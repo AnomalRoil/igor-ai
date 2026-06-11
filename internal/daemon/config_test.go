@@ -1,0 +1,156 @@
+package daemon
+
+import "testing"
+
+// mapEnv is a hermetic env implementation for tests.
+type mapEnv map[string]string
+
+func (m mapEnv) get(k string) string { return m[k] }
+
+func TestBuildConfig_GatewayDefault(t *testing.T) {
+	c, err := buildConfig(atuinConfig{}, mapEnv{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Wire != wireAnthropic {
+		t.Errorf("wire = %v", c.Wire)
+	}
+	if c.BaseURL != "http://169.254.169.254/gateway/llm/anthropic" {
+		t.Errorf("base = %q", c.BaseURL)
+	}
+	if c.APIKey != "" {
+		t.Errorf("gateway should need no key, got %q", c.APIKey)
+	}
+	if c.Listen != defaultListen {
+		t.Errorf("listen = %q", c.Listen)
+	}
+}
+
+func TestBuildConfig_GatewayOpenAI(t *testing.T) {
+	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "gateway-openai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Wire != wireOpenAI || c.BaseURL != "http://169.254.169.254/gateway/llm/openai" {
+		t.Errorf("unexpected gateway-openai config: %+v", c)
+	}
+}
+
+func TestBuildConfig_DirectAnthropicRequiresKey(t *testing.T) {
+	if _, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "anthropic"}); err == nil {
+		t.Fatal("expected error when key missing")
+	}
+	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "anthropic", "IGOR_API_KEY": "sk-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Wire != wireAnthropic || c.BaseURL != anthropicAPI || c.APIKey != "sk-123" {
+		t.Errorf("unexpected anthropic config: %+v", c)
+	}
+}
+
+func TestBuildConfig_AnthropicProviderEnvKey(t *testing.T) {
+	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "anthropic", "ANTHROPIC_API_KEY": "from-anthropic-env"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.APIKey != "from-anthropic-env" {
+		t.Errorf("ANTHROPIC_API_KEY fallback not used: %q", c.APIKey)
+	}
+}
+
+func TestBuildConfig_EnvOverrides(t *testing.T) {
+	c, err := buildConfig(atuinConfig{}, mapEnv{
+		"IGOR_BACKEND":    "gateway",
+		"IGOR_MODEL":      "claude-opus-4-8",
+		"IGOR_LISTEN":     "0.0.0.0:9999",
+		"IGOR_MAX_TOKENS": "256",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Model != "claude-opus-4-8" || c.Listen != "0.0.0.0:9999" || c.MaxTokens != 256 {
+		t.Errorf("overrides not applied: %+v", c)
+	}
+}
+
+func TestBuildConfig_Ollama(t *testing.T) {
+	// Local backend: OpenAI wire, no key required (no secrets to leak).
+	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "ollama"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Wire != wireOpenAI {
+		t.Errorf("wire = %v, want openai", c.Wire)
+	}
+	if c.BaseURL != "http://localhost:11434" {
+		t.Errorf("base = %q", c.BaseURL)
+	}
+	if c.APIKey != "" {
+		t.Errorf("ollama should use no key, got %q", c.APIKey)
+	}
+	if c.Model != defaultOllamaMdl {
+		t.Errorf("model = %q", c.Model)
+	}
+	if c.tokenParam != "max_tokens" {
+		t.Errorf("tokenParam = %q, want max_tokens", c.tokenParam)
+	}
+}
+
+func TestBuildConfig_OllamaHostEnv(t *testing.T) {
+	cases := map[string]string{
+		"192.168.1.5:11434":      "http://192.168.1.5:11434",
+		"http://gpu-box:11434/":  "http://gpu-box:11434",
+		"https://ollama.lan:443": "https://ollama.lan:443",
+	}
+	for host, want := range cases {
+		c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "ollama", "OLLAMA_HOST": host})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.BaseURL != want {
+			t.Errorf("OLLAMA_HOST=%q -> base %q, want %q", host, c.BaseURL, want)
+		}
+	}
+}
+
+func TestBuildConfig_OllamaModelOverride(t *testing.T) {
+	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "ollama", "IGOR_MODEL": "qwen2.5-coder"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Model != "qwen2.5-coder" {
+		t.Errorf("model override = %q", c.Model)
+	}
+}
+
+func TestBuildConfig_UnknownBackend(t *testing.T) {
+	if _, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "llama"}); err == nil {
+		t.Fatal("expected error for unknown backend")
+	}
+}
+
+func TestResolveModel(t *testing.T) {
+	c := &Config{Model: "default"}
+	if got := c.resolveModel("  override  "); got != "override" {
+		t.Errorf("override = %q", got)
+	}
+	if got := c.resolveModel(""); got != "default" {
+		t.Errorf("default = %q", got)
+	}
+}
+
+func TestHostPortFromEndpoint(t *testing.T) {
+	cases := map[string]string{
+		"http://127.0.0.1:8788":  "127.0.0.1:8788",
+		"https://localhost:9000": "localhost:9000",
+		"http://example.com":     "example.com",
+		"":                       "",
+		"not a url":              "",
+	}
+	for in, want := range cases {
+		if got := hostPortFromEndpoint(in); got != want {
+			t.Errorf("hostPortFromEndpoint(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
