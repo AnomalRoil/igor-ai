@@ -1,0 +1,7 @@
+# golangci-lint v2 configuration.
+# Uses the default (standard) linter set: errcheck, govet, ineffassign,
+# staticcheck, unused. Test files are linted too.
+version: "2"
+
+run:
+  timeout: 5m
