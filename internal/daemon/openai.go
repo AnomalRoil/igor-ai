@@ -212,7 +212,57 @@ func anthropicToOpenAIMessages(system string, msgs []json.RawMessage) ([]openAIM
 		}
 	}
 
-	return out, nil
+	return repairToolPairing(out), nil
+}
+
+// repairToolPairing enforces the OpenAI contract that every assistant
+// `tool_calls` entry is answered by a `tool` message with the matching id. Atuin
+// can replay a history where a tool call was never completed — e.g. the user
+// abandoned it and started a new invocation — which leaves a dangling assistant
+// tool_call. Ollama accepts the malformed sequence but the model degrades
+// (notably it starts emitting tool calls as plain text), so we inject a synthetic
+// "interrupted" tool result for any tool_call id left unanswered before the next
+// non-tool message.
+func repairToolPairing(msgs []openAIMessage) []openAIMessage {
+	out := make([]openAIMessage, 0, len(msgs))
+	var pending []string // tool_call ids still awaiting a `tool` response
+
+	flush := func() {
+		for _, id := range pending {
+			out = append(out, openAIMessage{
+				Role:       "tool",
+				ToolCallID: id,
+				Content:    "[no result: tool call was not completed]",
+			})
+		}
+		pending = nil
+	}
+
+	for _, m := range msgs {
+		if m.Role == "tool" {
+			pending = removeString(pending, m.ToolCallID)
+			out = append(out, m)
+			continue
+		}
+		// Any non-tool message must come after all outstanding tool calls are
+		// answered; stub the ones that weren't.
+		flush()
+		out = append(out, m)
+		for _, tc := range m.ToolCalls {
+			pending = append(pending, tc.ID)
+		}
+	}
+	flush() // trailing assistant tool_call with no following message
+	return out
+}
+
+func removeString(s []string, v string) []string {
+	for i, x := range s {
+		if x == v {
+			return append(s[:i], s[i+1:]...)
+		}
+	}
+	return s
 }
 
 // toolResultContent extracts a tool_result's content as a plain string. The

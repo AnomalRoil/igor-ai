@@ -60,6 +60,55 @@ func TestAnthropicToOpenAIMessages(t *testing.T) {
 	}
 }
 
+// TestAnthropicToOpenAIMessages_DanglingToolCall reproduces the real failure:
+// Atuin replays a history where an assistant tool_call was never answered (a new
+// invocation started first). The OpenAI wire requires each tool_call to be
+// answered, so igor-ai must inject a synthetic tool result before the next
+// non-tool message — otherwise Ollama models degrade and emit tool calls as text.
+func TestAnthropicToOpenAIMessages_DanglingToolCall(t *testing.T) {
+	msgs := []json.RawMessage{
+		raw(`{"role":"user","content":"how to pull a branch?"}`),
+		raw(`{"role":"assistant","content":[{"type":"tool_use","id":"call_x","name":"atuin_history","input":{"query":"git clone ssh"}}]}`),
+		raw(`{"role":"user","content":"[Note: new invocation]"}`),
+		raw(`{"role":"user","content":"how to pull a branch I created?"}`),
+	}
+
+	out, err := anthropicToOpenAIMessages("", msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// user, assistant(tool_call), SYNTHETIC tool, user, user
+	if len(out) != 5 {
+		t.Fatalf("want 5 messages (incl. synthetic tool), got %d: %+v", len(out), out)
+	}
+	if out[1].Role != "assistant" || len(out[1].ToolCalls) != 1 {
+		t.Fatalf("assistant tool_call missing: %+v", out[1])
+	}
+	tool := out[2]
+	if tool.Role != "tool" || tool.ToolCallID != "call_x" {
+		t.Fatalf("expected synthetic tool result for call_x, got %+v", tool)
+	}
+	if out[3].Role != "user" || out[4].Role != "user" {
+		t.Errorf("user messages should follow the repaired tool result: %+v", out[3:])
+	}
+}
+
+// TestRepairToolPairing_WellFormedUnchanged ensures a properly answered tool
+// call is left exactly as-is.
+func TestRepairToolPairing_WellFormedUnchanged(t *testing.T) {
+	in := []openAIMessage{
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", ToolCalls: []openAIToolCall{{ID: "a"}}},
+		{Role: "tool", ToolCallID: "a", Content: "result"},
+		{Role: "assistant", Content: "done"},
+	}
+	out := repairToolPairing(in)
+	if len(out) != len(in) {
+		t.Fatalf("well-formed history should be unchanged, got %d msgs: %+v", len(out), out)
+	}
+}
+
 func TestAnthropicToOpenAIMessages_NoSystem(t *testing.T) {
 	out, err := anthropicToOpenAIMessages("", []json.RawMessage{raw(`{"role":"user","content":"hi"}`)})
 	if err != nil {

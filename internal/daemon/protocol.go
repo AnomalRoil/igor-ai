@@ -73,10 +73,18 @@ type frameWriter struct {
 	w       http.ResponseWriter
 	flusher http.Flusher
 
-	// debug, when set, makes the writer accumulate the assistant's answer and
-	// log it (plus each tool call) at DEBUG level.
-	debug  bool
-	answer strings.Builder // accumulated text deltas, for debug logging
+	// debug, when set, makes the writer accumulate the assistant's answer so it
+	// can be logged as a single DEBUG line when the turn completes.
+	debug     bool
+	answer    strings.Builder  // accumulated text deltas
+	toolCalls []loggedToolCall // accumulated tool calls
+}
+
+// loggedToolCall is one tool call captured for the answer debug log.
+type loggedToolCall struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Input string `json:"input"`
 }
 
 func newFrameWriter(w http.ResponseWriter) (*frameWriter, error) {
@@ -121,7 +129,7 @@ func (f *frameWriter) toolCall(id, name string, input json.RawMessage) error {
 		input = json.RawMessage("{}")
 	}
 	if f.debug {
-		slog.Debug("answer tool_call", "id", id, "name", name, "input", string(input))
+		f.toolCalls = append(f.toolCalls, loggedToolCall{ID: id, Name: name, Input: string(input)})
 	}
 	return f.emit("tool_call", struct {
 		ID    string          `json:"id"`
@@ -132,7 +140,12 @@ func (f *frameWriter) toolCall(id, name string, input json.RawMessage) error {
 
 func (f *frameWriter) done(sessionID string) error {
 	if f.debug {
-		slog.Debug("answer text", "session", sessionID, "text", f.answer.String())
+		// One log line for the whole answer, mirroring the single "upstream
+		// request" line, so a turn reads as request -> answer.
+		slog.Debug("upstream answer",
+			"session", sessionID,
+			"text", f.answer.String(),
+			"tool_calls", f.toolCalls)
 	}
 	return f.emit("done", map[string]string{"session_id": sessionID})
 }
