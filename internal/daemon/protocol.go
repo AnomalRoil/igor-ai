@@ -3,7 +3,9 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"strings"
 )
 
 // This file defines the wire protocol that Atuin AI's CLI speaks to its "hub".
@@ -70,6 +72,11 @@ type skillSummary struct {
 type frameWriter struct {
 	w       http.ResponseWriter
 	flusher http.Flusher
+
+	// debug, when set, makes the writer accumulate the assistant's answer and
+	// log it (plus each tool call) at DEBUG level.
+	debug  bool
+	answer strings.Builder // accumulated text deltas, for debug logging
 }
 
 func newFrameWriter(w http.ResponseWriter) (*frameWriter, error) {
@@ -103,12 +110,18 @@ func (f *frameWriter) emit(event string, payload any) error {
 // crates/atuin-ai/src/stream.rs.
 
 func (f *frameWriter) text(content string) error {
+	if f.debug {
+		f.answer.WriteString(content)
+	}
 	return f.emit("text", map[string]string{"content": content})
 }
 
 func (f *frameWriter) toolCall(id, name string, input json.RawMessage) error {
 	if len(input) == 0 {
 		input = json.RawMessage("{}")
+	}
+	if f.debug {
+		slog.Debug("answer tool_call", "id", id, "name", name, "input", string(input))
 	}
 	return f.emit("tool_call", struct {
 		ID    string          `json:"id"`
@@ -118,6 +131,9 @@ func (f *frameWriter) toolCall(id, name string, input json.RawMessage) error {
 }
 
 func (f *frameWriter) done(sessionID string) error {
+	if f.debug {
+		slog.Debug("answer text", "session", sessionID, "text", f.answer.String())
+	}
 	return f.emit("done", map[string]string{"session_id": sessionID})
 }
 

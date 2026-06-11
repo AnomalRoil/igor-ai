@@ -1,6 +1,7 @@
 # igor-ai
 
-A thin daemon that lets [Atuin AI](https://github.com/atuinsh/atuin) talk to the
+A thin daemon that lets [Atuin AI](https://github.com/atuinsh/atuin) talk to a
+local [Ollama](https://ollama.com) instance (the default), the
 [exe.dev LLM gateway](https://exe.dev/docs/shelley/llm-gateway), or directly to the
 Anthropic or OpenAI APIs — without an Atuin Hub account.
 
@@ -17,10 +18,10 @@ results appended. So igor-ai is stateless per request — it never executes tool
 it just translates a single LLM turn.
 
 ```
-Atuin AI CLI ──/api/cli/chat (hub SSE)──▶ igor-ai ──┬─▶ exe.dev gateway (default, no key)
+Atuin AI CLI ──/api/cli/chat (hub SSE)──▶ igor-ai ──┬─▶ Ollama (default, local models, no key)
+                                                     ├─▶ exe.dev gateway (no key)
                                                      ├─▶ Anthropic Messages API
-                                                     ├─▶ OpenAI Chat Completions API
-                                                     └─▶ Ollama (local models, no key)
+                                                     └─▶ OpenAI Chat Completions API
 ```
 
 ## Install / run
@@ -30,9 +31,17 @@ go build -o igor-ai ./cmd/igor-ai
 ./igor-ai
 ```
 
-By default it listens on `127.0.0.1:8788` and uses the exe.dev gateway with the
-Anthropic dialect — no API key required inside an exe.dev VM (the gateway
-authenticates the VM).
+By default it listens on `127.0.0.1:8788` and talks to a local Ollama instance
+(`http://localhost:11434`) using the model
+`hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0` — no API key, nothing leaves
+your machine. Make sure Ollama is running and the model is pulled:
+
+```sh
+ollama pull hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0
+```
+
+To use the exe.dev gateway instead (Anthropic dialect, no API key required inside
+an exe.dev VM, where the gateway authenticates the VM), set `IGOR_BACKEND=gateway`.
 
 ## Point Atuin at it
 
@@ -67,13 +76,14 @@ endpoint = "http://127.0.0.1:8788"
 api_token = "local"
 
 [ai.igor]
-backend = "gateway"            # gateway | gateway-openai | anthropic | openai
-model   = "claude-opus-4-8"
+backend = "ollama"             # ollama | gateway | gateway-openai | anthropic | openai
+model   = "hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0"
 # api_key       = "sk-..."     # for the anthropic / openai backends
 # listen        = "127.0.0.1:8788"
 # base_url      = "..."        # override the upstream base URL
 # max_tokens    = 4096
 # incoming_token = "..."       # require this bearer token from Atuin
+# debug         = true         # log upstream requests and answers
 ```
 
 igor-ai reads `[ai].endpoint` to **derive its own listen address**, so the two
@@ -90,49 +100,68 @@ Every `[ai.igor]` key has an env-var equivalent that overrides it:
 
 | Variable | `[ai.igor]` key | Default | Meaning |
 | --- | --- | --- | --- |
-| `IGOR_BACKEND` | `backend` | `gateway` | `gateway`, `gateway-openai`, `anthropic`, `openai`, or `ollama` |
+| `IGOR_BACKEND` | `backend` | `ollama` | `ollama`, `gateway`, `gateway-openai`, `anthropic`, or `openai` |
 | `IGOR_MODEL` | `model` | per-backend | Model id (e.g. `claude-opus-4-8`, `gpt-4o`) |
 | `IGOR_LISTEN` | `listen` | from endpoint, else `127.0.0.1:8788` | Bind address |
 | `IGOR_API_KEY` | `api_key` | — | Key for the `anthropic` / `openai` backends |
 | `IGOR_BASE_URL` | `base_url` | per-backend | Override the upstream base URL |
 | `IGOR_MAX_TOKENS` | `max_tokens` | `4096` | Max response tokens |
 | `IGOR_INCOMING_TOKEN` | `incoming_token` | — | If set, require this bearer token from Atuin |
+| `IGOR_DEBUG` | `debug` | `false` | Verbose logging: full upstream request body and assembled answer per turn |
 
 For the direct backends the key may also come from `ANTHROPIC_API_KEY` /
 `OPENAI_API_KEY`.
 
 ### Backends
 
-- **`gateway`** (default) — exe.dev gateway, Anthropic dialect, no key needed.
+- **`ollama`** (default) — local models via [Ollama](https://ollama.com)'s
+  OpenAI-compatible endpoint, default model
+  `hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0`. **No API key**, so nothing
+  leaves your machine and there are no provider secrets to leak. Honors
+  `OLLAMA_HOST` (defaults to `http://localhost:11434`).
+- **`gateway`** — exe.dev gateway, Anthropic dialect, no key needed.
 - **`gateway-openai`** — exe.dev gateway, OpenAI dialect, no key needed.
 - **`anthropic`** — `api.anthropic.com`; set `IGOR_API_KEY` (or `ANTHROPIC_API_KEY`).
 - **`openai`** — `api.openai.com`; set `IGOR_API_KEY` (or `OPENAI_API_KEY`).
-- **`ollama`** — local models via [Ollama](https://ollama.com)'s OpenAI-compatible
-  endpoint. **No API key**, so nothing leaves your machine and there are no
-  provider secrets to leak. Honors `OLLAMA_HOST` (defaults to
-  `http://localhost:11434`).
 
 ### Choosing a model
 
 ```sh
+# default: local Ollama with the bundled default model (no flags needed)
+./igor-ai
+
+# a different local Ollama model
+IGOR_MODEL=qwen2.5-coder ./igor-ai
+
 # exe.dev gateway with a specific Claude model
-IGOR_MODEL=claude-opus-4-8 ./igor-ai
+IGOR_BACKEND=gateway IGOR_MODEL=claude-opus-4-8 ./igor-ai
 
 # your own OpenAI key
 IGOR_BACKEND=openai IGOR_API_KEY=sk-... IGOR_MODEL=gpt-4o ./igor-ai
-
-# fully local, no keys, no data leaving the machine
-IGOR_BACKEND=ollama IGOR_MODEL=llama3.1 ./igor-ai
 ```
 
-> For the `ollama` backend, pick a model that supports tool calling (e.g.
-> `llama3.1`, `qwen2.5-coder`, `mistral-nemo`) so Atuin's file/shell tools work.
-> `ollama pull <model>` first.
+> For the `ollama` backend, pick a model that supports tool calling (e.g. the
+> default Gemma, `qwen2.5-coder`, `mistral-nemo`) so Atuin's file/shell tools
+> work. `ollama pull <model>` first.
 
 Atuin can also override the model per session via `ATUIN_AI__MODEL`, which it
 sends as `config.model`; that takes precedence over `IGOR_MODEL`.
 
 See the [gateway model list](https://exe.dev/llm-gateway-models) for valid ids.
+
+### Debugging
+
+igor-ai logs to stderr via `slog`. Set `IGOR_DEBUG=true` (or `debug = true` in
+`[ai.igor]`) to raise the level to `DEBUG`, which logs, for every turn, the full
+upstream request body sent to the provider and the assembled assistant answer
+(text plus any tool calls) — so you can see exactly what goes out and comes back.
+
+```sh
+IGOR_DEBUG=true ./igor-ai
+```
+
+> Debug logs include prompts, message history and tool inputs in full. Keep it
+> off in shared environments.
 
 ## Health check
 

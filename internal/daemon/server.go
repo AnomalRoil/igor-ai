@@ -2,7 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 )
@@ -35,8 +35,9 @@ func (s *Server) Handler() http.Handler {
 
 // Run starts the daemon and blocks.
 func (s *Server) Run() error {
-	log.Printf("igor-ai listening on %s — backend wire=%s base=%s model=%s",
-		s.cfg.Listen, s.cfg.Wire, s.cfg.BaseURL, s.cfg.Model)
+	slog.Info("igor-ai listening",
+		"addr", s.cfg.Listen, "wire", s.cfg.Wire, "base", s.cfg.BaseURL,
+		"model", s.cfg.Model, "debug", s.cfg.Debug)
 	return http.ListenAndServe(s.cfg.Listen, s.Handler())
 }
 
@@ -61,6 +62,14 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	tools := toolsForCapabilities(req.Config.Capabilities, req.Config.Skills)
 	system := buildSystemPrompt(req.Context, tools, req.Config.Skills, req.Config.SkillsOverflow)
 
+	slog.Debug("incoming chat request",
+		"invocation", req.InvocationID,
+		"session", req.SessionID,
+		"model", s.cfg.resolveModel(req.Config.Model),
+		"messages", len(req.Messages),
+		"capabilities", req.Config.Capabilities,
+		"tools", len(tools))
+
 	upstream := &upstreamRequest{
 		Model:     s.cfg.resolveModel(req.Config.Model),
 		MaxTokens: s.cfg.MaxTokens,
@@ -75,11 +84,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	fw.debug = s.cfg.Debug
 
 	sessionID := sessionIDFor(req)
 
 	if err := s.provider.Stream(r.Context(), s.cfg, upstream, fw); err != nil {
-		log.Printf("stream error (invocation=%s): %v", req.InvocationID, err)
+		slog.Error("stream error", "invocation", req.InvocationID, "err", err)
 		_ = fw.errorFrame(err.Error())
 		return
 	}

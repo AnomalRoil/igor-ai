@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 )
 
@@ -45,6 +46,11 @@ func (anthropicProvider) Stream(ctx context.Context, c *Config, req *upstreamReq
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return err
+	}
+
+	if c.Debug {
+		slog.Debug("upstream request", "wire", "anthropic", "model", req.Model,
+			"url", c.BaseURL+"/v1/messages", "body", string(raw))
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/messages", bytes.NewReader(raw))

@@ -7,8 +7,30 @@ type mapEnv map[string]string
 
 func (m mapEnv) get(k string) string { return m[k] }
 
-func TestBuildConfig_GatewayDefault(t *testing.T) {
+func TestBuildConfig_OllamaDefault(t *testing.T) {
 	c, err := buildConfig(atuinConfig{}, mapEnv{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Wire != wireOpenAI {
+		t.Errorf("wire = %v", c.Wire)
+	}
+	if c.BaseURL != ollamaBaseDefault {
+		t.Errorf("base = %q", c.BaseURL)
+	}
+	if c.Model != defaultOllamaMdl {
+		t.Errorf("model = %q", c.Model)
+	}
+	if c.APIKey != "" {
+		t.Errorf("ollama should need no key, got %q", c.APIKey)
+	}
+	if c.Listen != defaultListen {
+		t.Errorf("listen = %q", c.Listen)
+	}
+}
+
+func TestBuildConfig_Gateway(t *testing.T) {
+	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "gateway"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -20,9 +42,6 @@ func TestBuildConfig_GatewayDefault(t *testing.T) {
 	}
 	if c.APIKey != "" {
 		t.Errorf("gateway should need no key, got %q", c.APIKey)
-	}
-	if c.Listen != defaultListen {
-		t.Errorf("listen = %q", c.Listen)
 	}
 }
 
@@ -71,6 +90,43 @@ func TestBuildConfig_EnvOverrides(t *testing.T) {
 	}
 	if c.Model != "claude-opus-4-8" || c.Listen != "0.0.0.0:9999" || c.MaxTokens != 256 {
 		t.Errorf("overrides not applied: %+v", c)
+	}
+}
+
+func TestBuildConfig_Debug(t *testing.T) {
+	// Default is off.
+	c, err := buildConfig(atuinConfig{}, mapEnv{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Debug {
+		t.Errorf("debug should default to false")
+	}
+
+	// Env enables it.
+	c, err = buildConfig(atuinConfig{}, mapEnv{"IGOR_DEBUG": "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Debug {
+		t.Errorf("IGOR_DEBUG=true should enable debug")
+	}
+
+	// File enables it; env overrides back to off.
+	tru := true
+	file := atuinConfig{}
+	file.AI.Igor.Debug = &tru
+	c, err = buildConfig(file, mapEnv{"IGOR_DEBUG": "false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Debug {
+		t.Errorf("IGOR_DEBUG=false should override file debug=true")
+	}
+
+	// Invalid env value is an error.
+	if _, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_DEBUG": "nope"}); err == nil {
+		t.Errorf("expected error for invalid IGOR_DEBUG")
 	}
 }
 

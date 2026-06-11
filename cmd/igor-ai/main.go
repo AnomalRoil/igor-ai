@@ -1,5 +1,6 @@
-// Command igor-ai is a thin daemon that lets Atuin AI talk to the exe.dev LLM
-// gateway, or directly to the Anthropic or OpenAI APIs.
+// Command igor-ai is a thin daemon that lets Atuin AI talk to a local Ollama
+// instance (the default), the exe.dev LLM gateway, or directly to the Anthropic
+// or OpenAI APIs.
 //
 // Atuin AI speaks a custom "hub" SSE protocol on POST /api/cli/chat. igor-ai
 // terminates that protocol, translates a single assistant turn to the
@@ -17,14 +18,16 @@
 // (Atuin ignores unknown keys, so one file holds everything) or via environment
 // variables, which take precedence. See internal/daemon/config.go and README.md.
 //
-//	IGOR_BACKEND   gateway | gateway-openai | anthropic | openai | ollama  (default gateway)
+//	IGOR_BACKEND   ollama | gateway | gateway-openai | anthropic | openai  (default ollama)
 //	IGOR_MODEL     model id override
 //	IGOR_API_KEY   key for the anthropic/openai backends
 //	IGOR_LISTEN    bind address (default: derived from [ai].endpoint, else 127.0.0.1:8788)
+//	IGOR_DEBUG     true to log upstream requests and answers
 package main
 
 import (
-	"log"
+	"log/slog"
+	"os"
 
 	"github.com/AnomalRoil/igor-ai/internal/daemon"
 )
@@ -32,9 +35,13 @@ import (
 func main() {
 	cfg, err := daemon.LoadConfig()
 	if err != nil {
-		log.Fatalf("igor-ai: %v", err)
+		// Logging isn't configured yet; emit at the default level and exit.
+		slog.Error("igor-ai: failed to load config", "err", err)
+		os.Exit(1)
 	}
+	daemon.SetupLogging(cfg)
 	if err := daemon.NewServer(cfg).Run(); err != nil {
-		log.Fatalf("igor-ai: %v", err)
+		slog.Error("igor-ai: server stopped", "err", err)
+		os.Exit(1)
 	}
 }

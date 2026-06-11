@@ -43,6 +43,10 @@ type Config struct {
 	// bearer token. Empty disables the check (typical for a localhost daemon).
 	IncomingToken string
 
+	// Debug enables verbose logging: the full upstream request body and the
+	// assembled assistant answer for each turn are logged at DEBUG level.
+	Debug bool
+
 	// AnthropicVersion is sent as the `anthropic-version` header.
 	AnthropicVersion string
 
@@ -64,7 +68,7 @@ const (
 	defaultOAIModel   = "gpt-4o"
 	defaultClaudeMdl  = "claude-sonnet-4-6"
 	ollamaBaseDefault = "http://localhost:11434"
-	defaultOllamaMdl  = "llama3.1"
+	defaultOllamaMdl  = "hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0"
 )
 
 // atuinConfig is the subset of Atuin's config.toml that igor-ai reads. Atuin
@@ -91,6 +95,7 @@ type igorSection struct {
 	MaxTokens        *int   `toml:"max_tokens"`
 	IncomingToken    string `toml:"incoming_token"`
 	AnthropicVersion string `toml:"anthropic_version"`
+	Debug            *bool  `toml:"debug"`
 }
 
 // LoadConfig builds a Config by merging, in increasing order of precedence:
@@ -120,7 +125,7 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 	ig := file.AI.Igor
 
 	// (1) backend: env > file > default.
-	backend := strings.ToLower(firstNonEmpty(e.get("IGOR_BACKEND"), ig.Backend, "gateway"))
+	backend := strings.ToLower(firstNonEmpty(e.get("IGOR_BACKEND"), ig.Backend, "ollama"))
 
 	c := &Config{
 		MaxTokens:        defaultMaxTokens,
@@ -170,6 +175,9 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 	c.Listen = firstNonEmpty(ig.Listen, c.Listen)
 	c.IncomingToken = firstNonEmpty(ig.IncomingToken, c.IncomingToken)
 	c.AnthropicVersion = firstNonEmpty(ig.AnthropicVersion, c.AnthropicVersion)
+	if ig.Debug != nil {
+		c.Debug = *ig.Debug
+	}
 	if ig.MaxTokens != nil {
 		if *ig.MaxTokens <= 0 {
 			return nil, fmt.Errorf("invalid [ai.igor] max_tokens %d", *ig.MaxTokens)
@@ -183,6 +191,13 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 	c.Listen = firstNonEmpty(e.get("IGOR_LISTEN"), c.Listen)
 	c.IncomingToken = firstNonEmpty(e.get("IGOR_INCOMING_TOKEN"), c.IncomingToken)
 	c.AnthropicVersion = firstNonEmpty(e.get("IGOR_ANTHROPIC_VERSION"), c.AnthropicVersion)
+	if v := e.get("IGOR_DEBUG"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid IGOR_DEBUG %q (want a boolean)", v)
+		}
+		c.Debug = b
+	}
 	if v := e.get("IGOR_MAX_TOKENS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
