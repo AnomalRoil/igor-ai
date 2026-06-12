@@ -120,7 +120,7 @@ data: [DONE]
 
 func TestParseOpenAIStream(t *testing.T) {
 	fw, read := newCaptureWriter(t)
-	if err := parseOpenAIStream(strings.NewReader(openAITextAndTool), fw); err != nil {
+	if err := parseOpenAIStream(strings.NewReader(openAITextAndTool), fw, nil); err != nil {
 		t.Fatal(err)
 	}
 	frames := read()
@@ -150,7 +150,7 @@ data: [DONE]
 
 `
 	fw, read := newCaptureWriter(t)
-	if err := parseOpenAIStream(strings.NewReader(stream), fw); err != nil {
+	if err := parseOpenAIStream(strings.NewReader(stream), fw, nil); err != nil {
 		t.Fatal(err)
 	}
 	tc := framesByEvent(read(), "tool_call")
@@ -159,5 +159,61 @@ data: [DONE]
 	}
 	if tc[0].Data["id"] != "c0" || tc[1].Data["id"] != "c1" {
 		t.Errorf("tool call order/ids wrong: %+v", tc)
+	}
+}
+
+// TestParseOpenAIStream_TextEncodedToolCall reproduces the Ollama/qwen2.5-coder
+// failure: the model streams a tool call as plain-text JSON content with an
+// empty tool_calls field. igor-ai must recover it as a real tool_call rather
+// than forwarding it as the assistant's answer.
+func TestParseOpenAIStream_TextEncodedToolCall(t *testing.T) {
+	stream := `data: {"choices":[{"delta":{"role":"assistant","content":"{\"name\": \"execute_shell_command\", \"arguments\": {\"command\": \"docker ps -a\"}}"},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`
+	fw, read := newCaptureWriter(t)
+	known := map[string]bool{"execute_shell_command": true}
+	if err := parseOpenAIStream(strings.NewReader(stream), fw, known); err != nil {
+		t.Fatal(err)
+	}
+	frames := read()
+	if got := joinText(frames); got != "" {
+		t.Errorf("text-encoded tool call leaked as text: %q", got)
+	}
+	tc := framesByEvent(frames, "tool_call")
+	if len(tc) != 1 {
+		t.Fatalf("want 1 recovered tool_call, got %d (%+v)", len(tc), frames)
+	}
+	if tc[0].Data["name"] != "execute_shell_command" {
+		t.Errorf("recovered tool name wrong: %+v", tc[0].Data)
+	}
+	input, _ := tc[0].Data["input"].(map[string]any)
+	if input["command"] != "docker ps -a" {
+		t.Errorf("recovered tool input wrong: %+v", input)
+	}
+}
+
+// TestParseOpenAIStream_JSONAnswerNotMisread ensures a genuine JSON answer whose
+// "name" is not an offered tool is passed through as text, never as a call.
+func TestParseOpenAIStream_JSONAnswerNotMisread(t *testing.T) {
+	stream := `data: {"choices":[{"delta":{"content":"{\"name\": \"docker\", \"note\": \"a container runtime\"}"},"finish_reason":null}]}
+
+data: [DONE]
+
+`
+	fw, read := newCaptureWriter(t)
+	known := map[string]bool{"execute_shell_command": true}
+	if err := parseOpenAIStream(strings.NewReader(stream), fw, known); err != nil {
+		t.Fatal(err)
+	}
+	frames := read()
+	if len(framesByEvent(frames, "tool_call")) != 0 {
+		t.Fatalf("JSON answer must not become a tool_call: %+v", frames)
+	}
+	if joinText(frames) != `{"name": "docker", "note": "a container runtime"}` {
+		t.Errorf("JSON answer should pass through verbatim: %q", joinText(frames))
 	}
 }
