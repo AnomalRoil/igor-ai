@@ -43,6 +43,77 @@ ollama pull hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0
 To use the exe.dev gateway instead (Anthropic dialect, no API key required inside
 an exe.dev VM, where the gateway authenticates the VM), set `IGOR_BACKEND=gateway`.
 
+## Run in the background
+
+igor-ai is a long-lived daemon, so you'll usually want it running in the
+background and surviving logout/reboot. Pick whichever fits your machine.
+
+### systemd (Linux)
+
+Drop a user service at `~/.config/systemd/user/igor-ai.service`:
+
+```ini
+[Unit]
+Description=igor-ai — Atuin AI ↔ local/upstream LLM bridge
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/igor-ai
+Restart=on-failure
+# Configure via env here, or rely on ~/.config/atuin/config.toml
+# Environment=IGOR_BACKEND=gateway
+# Environment=IGOR_MODEL=claude-opus-4-8
+
+[Install]
+WantedBy=default.target
+```
+
+Then install the binary somewhere stable, enable, and start it:
+
+```sh
+go build -o ~/.local/bin/igor-ai ./cmd/igor-ai
+systemctl --user daemon-reload
+systemctl --user enable --now igor-ai
+# survive logout (start at boot, no active session needed):
+loginctl enable-linger "$USER"
+
+systemctl --user status igor-ai      # check it's running
+journalctl --user -u igor-ai -f      # follow logs
+```
+
+### launchd (macOS)
+
+Create `~/Library/LaunchAgents/dev.exe.igor-ai.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>            <string>dev.exe.igor-ai</string>
+  <key>ProgramArguments</key> <array><string>/usr/local/bin/igor-ai</string></array>
+  <key>RunAtLoad</key>        <true/>
+  <key>KeepAlive</key>        <true/>
+  <key>StandardOutPath</key>  <string>/tmp/igor-ai.log</string>
+  <key>StandardErrorPath</key><string>/tmp/igor-ai.log</string>
+</dict>
+</plist>
+```
+
+```sh
+go build -o /usr/local/bin/igor-ai ./cmd/igor-ai
+launchctl load ~/Library/LaunchAgents/dev.exe.igor-ai.plist
+```
+
+### nohup (quick and dirty)
+
+No supervisor, won't restart on crash or reboot — fine for a quick try:
+
+```sh
+nohup ./igor-ai > igor-ai.log 2>&1 &
+```
+
 ## Point Atuin at it
 
 In `~/.config/atuin/config.toml`:
