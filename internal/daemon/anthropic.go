@@ -41,6 +41,15 @@ func (anthropicProvider) Stream(ctx context.Context, c *Config, req *upstreamReq
 	}
 	if len(tools) > 0 {
 		body["tools"] = tools
+		// Force one tool call per turn. Atuin runs the agent loop client-side and
+		// executes a turn's tool calls against a single shared resource (notably
+		// the Atuin history sqlite DB); parallel calls — e.g. two atuin_history
+		// lookups in one turn — make the client hang. Serializing them lets the
+		// loop complete one call, replay the result, and continue.
+		body["tool_choice"] = map[string]any{
+			"type":                      "auto",
+			"disable_parallel_tool_use": true,
+		}
 	}
 
 	raw, err := json.Marshal(body)

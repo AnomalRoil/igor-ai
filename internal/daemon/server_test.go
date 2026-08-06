@@ -133,6 +133,15 @@ func TestEndToEnd_AnthropicBackend(t *testing.T) {
 			t.Errorf("upstream tools missing %q (got %v)", want, names)
 		}
 	}
+	// Parallel tool calls must be disabled so the Atuin client never has to run
+	// two tools (e.g. two atuin_history lookups) at once, which hangs it.
+	tc2, ok := up.gotBody["tool_choice"].(map[string]any)
+	if !ok {
+		t.Fatalf("tool_choice not an object: %v", up.gotBody["tool_choice"])
+	}
+	if tc2["disable_parallel_tool_use"] != true {
+		t.Errorf("disable_parallel_tool_use not set: %v", tc2)
+	}
 }
 
 func TestEndToEnd_OpenAIBackend(t *testing.T) {
@@ -173,6 +182,10 @@ func TestEndToEnd_OpenAIBackend(t *testing.T) {
 	first, _ := msgs[0].(map[string]any)
 	if first["role"] != "system" {
 		t.Errorf("first message not system: %v", first)
+	}
+	// Parallel tool calls disabled — mirrors the Anthropic path.
+	if up.gotBody["parallel_tool_calls"] != false {
+		t.Errorf("parallel_tool_calls should be false, got %v", up.gotBody["parallel_tool_calls"])
 	}
 }
 

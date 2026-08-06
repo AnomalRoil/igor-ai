@@ -59,6 +59,11 @@ func (openAIProvider) Stream(ctx context.Context, c *Config, req *upstreamReques
 	if len(tools) > 0 {
 		body["tools"] = tools
 		body["tool_choice"] = "auto"
+		// Force one tool call per turn — see the matching note on the Anthropic
+		// path. Atuin executes a turn's tool calls client-side against a single
+		// shared resource (the history sqlite DB), and parallel calls hang it.
+		// Real OpenAI honors this; Ollama ignores unknown fields, so it's safe.
+		body["parallel_tool_calls"] = false
 	}
 
 	raw, err := json.Marshal(body)
