@@ -289,3 +289,18 @@ func TestHandleChat_UpstreamErrorBecomesErrorFrame(t *testing.T) {
 		t.Errorf("error frame missing status: %q", msg)
 	}
 }
+
+// Reasoning models reject parallel_tool_calls outright, so it must be omitted
+// for them and sent as false for everyone else.
+func TestEndToEnd_OpenAIParallelToolCallsGated(t *testing.T) {
+	for model, want := range map[string]bool{"gpt-4o": true, "gpt-5": true, "o3-mini": false, "o1": false, "o4-mini": false} {
+		up := newMockUpstream(t, openAITextAndTool)
+		srv := NewServer(&Config{Wire: wireOpenAI, BaseURL: up.server.URL, Model: model, MaxTokens: 1024, APIKey: "k"})
+		body := strings.Replace(atuinRequestBody, `"model": "claude-opus-4-8"`, `"model": ""`, 1)
+		postChat(t, srv, body)
+		v, sent := up.gotBody["parallel_tool_calls"]
+		if sent != want || (sent && v != false) {
+			t.Errorf("%s: parallel_tool_calls sent=%v value=%v, want sent=%v", model, sent, v, want)
+		}
+	}
+}

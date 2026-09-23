@@ -18,7 +18,7 @@ type recordedFrame struct {
 func newCaptureWriter(t *testing.T) (*frameWriter, func() []recordedFrame) {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	fw, err := newFrameWriter(rec)
+	fw, err := newFrameWriter(rec, "test-session")
 	if err != nil {
 		t.Fatalf("newFrameWriter: %v", err)
 	}

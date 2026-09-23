@@ -1,8 +1,12 @@
 package daemon
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 const anthropicTextAndTool = `event: message_start
@@ -141,6 +145,8 @@ func TestParseOpenAIStream(t *testing.T) {
 	}
 }
 
+// Ollama ignores parallel_tool_calls=false, so a second call in one turn is
+// dropped before it reaches Atuin, which would run both concurrently and hang.
 func TestParseOpenAIStream_MultipleToolCalls(t *testing.T) {
 	stream := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"read_file","arguments":"{\"file_path\":\"a\"}"}}]}}]}
 
@@ -154,11 +160,8 @@ data: [DONE]
 		t.Fatal(err)
 	}
 	tc := framesByEvent(read(), "tool_call")
-	if len(tc) != 2 {
-		t.Fatalf("want 2 tool_calls, got %d", len(tc))
-	}
-	if tc[0].Data["id"] != "c0" || tc[1].Data["id"] != "c1" {
-		t.Errorf("tool call order/ids wrong: %+v", tc)
+	if len(tc) != 1 || tc[0].Data["id"] != "c0" {
+		t.Fatalf("want only the first tool_call, got %+v", tc)
 	}
 }
 
@@ -215,5 +218,152 @@ data: [DONE]
 	}
 	if joinText(frames) != `{"name": "docker", "note": "a container runtime"}` {
 		t.Errorf("JSON answer should pass through verbatim: %q", joinText(frames))
+	}
+}
+
+// openAIFrames runs one OpenAI stream through the parser and returns the
+// frames it produced.
+func openAIFrames(t *testing.T, stream string, known ...string) []recordedFrame {
+	t.Helper()
+	tools := map[string]bool{}
+	for _, k := range known {
+		tools[k] = true
+	}
+	fw, read := newCaptureWriter(t)
+	if err := parseOpenAIStream(strings.NewReader(stream), fw, tools); err != nil {
+		t.Fatal(err)
+	}
+	return read()
+}
+
+func contentDeltas(parts ...string) string {
+	var b strings.Builder
+	for _, p := range parts {
+		raw, _ := json.Marshal(p)
+		b.WriteString(`data: {"choices":[{"delta":{"content":` + string(raw) + `}}]}` + "\n\n")
+	}
+	b.WriteString("data: [DONE]\n\n")
+	return b.String()
+}
+
+// The fence opener may arrive split across deltas; the JSON inside must still
+// be recovered as a call.
+func TestParseOpenAIStream_FenceSplitAcrossDeltas(t *testing.T) {
+	frames := openAIFrames(t, contentDeltas("``", "`json\n{\"name\":\"execute_shell_command\",", "\"arguments\":{\"command\":\"ls\"}}\n```"), "execute_shell_command")
+	if got := joinText(frames); got != "" {
+		t.Errorf("fenced tool call leaked as text: %q", got)
+	}
+	tc := framesByEvent(frames, "tool_call")
+	if len(tc) != 1 || tc[0].Data["name"] != "execute_shell_command" {
+		t.Fatalf("want 1 tool_call, got %+v", frames)
+	}
+}
+
+// A shell-fenced answer is prose: it must stream per delta, not be held.
+func TestParseOpenAIStream_ShellFenceStreams(t *testing.T) {
+	frames := openAIFrames(t, contentDeltas("```", "sh\n", "sudo systemctl restart nginx\n", "```\nThen check."), "execute_shell_command")
+	texts := framesByEvent(frames, "text")
+	if len(texts) < 3 {
+		t.Errorf("shell answer was held instead of streamed: %+v", texts)
+	}
+	if got := joinText(frames); got != "```sh\nsudo systemctl restart nginx\n```\nThen check." {
+		t.Errorf("text = %q", got)
+	}
+}
+
+// JSON that merely describes tools (extra keys, no arguments) is an answer,
+// not a call, even when it names offered tools.
+func TestParseOpenAIStream_ToolDescriptionNotMisread(t *testing.T) {
+	for name, body := range map[string]string{
+		"list":        `[{"name":"read_file","description":"reads"},{"name":"execute_shell_command","description":"runs"}]`,
+		"noArguments": `{"name":"atuin_history"}`,
+		"arrayArgs":   `{"name":"execute_shell_command","arguments":[1,2]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			frames := openAIFrames(t, contentDeltas(body), "read_file", "execute_shell_command", "atuin_history")
+			if len(framesByEvent(frames, "tool_call")) != 0 {
+				t.Fatalf("description became a tool_call: %+v", frames)
+			}
+			if joinText(frames) != body {
+				t.Errorf("text = %q, want %q", joinText(frames), body)
+			}
+		})
+	}
+}
+
+// Text ordering: text before calls, and a content echo of a structured call is
+// dropped rather than shown.
+func TestParseOpenAIStream_StructuredCallWithContent(t *testing.T) {
+	structured := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"execute_shell_command","arguments":"{\"command\":\"ls\"}"}}]}}]}` + "\n\n"
+	echo := `data: {"choices":[{"delta":{"content":"{\"name\":\"execute_shell_command\",\"arguments\":{\"command\":\"ls\"}}"}}]}` + "\n\n"
+	prose := `data: {"choices":[{"delta":{"content":"{\"note\":\"listing\"}"}}]}` + "\n\n"
+
+	frames := openAIFrames(t, echo+structured+"data: [DONE]\n\n", "execute_shell_command")
+	if got := joinText(frames); got != "" {
+		t.Errorf("echoed call shown as text: %q", got)
+	}
+	if len(framesByEvent(frames, "tool_call")) != 1 {
+		t.Errorf("want 1 tool_call, got %+v", frames)
+	}
+
+	frames = openAIFrames(t, prose+structured+"data: [DONE]\n\n", "execute_shell_command")
+	if len(frames) != 2 || frames[0].Event != "text" || frames[1].Event != "tool_call" {
+		t.Errorf("want [text tool_call], got %+v", frames)
+	}
+}
+
+// Tool input is always a JSON object on the wire, whatever the model sent.
+func TestParseOpenAIStream_NonObjectArguments(t *testing.T) {
+	for args, want := range map[string]int{`null`: 0, `[1,2]`: 0, `"{\"k\":1}"`: 1} {
+		enc, _ := json.Marshal(args)
+		stream := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"x","arguments":` + string(enc) + `}}]}}]}` + "\n\ndata: [DONE]\n\n"
+		tc := framesByEvent(openAIFrames(t, stream), "tool_call")
+		if len(tc) != 1 {
+			t.Fatalf("%s: want 1 tool_call, got %+v", args, tc)
+		}
+		in, ok := tc[0].Data["input"].(map[string]any)
+		if !ok || len(in) != want {
+			t.Errorf("arguments %s: input = %+v, want object with %d keys", args, tc[0].Data["input"], want)
+		}
+	}
+}
+
+// A stream that dies before [DONE] still delivers whatever text was held.
+func TestParseOpenAIStream_ErrorReleasesHeldText(t *testing.T) {
+	partial := `data: {"choices":[{"delta":{"content":"{\"partial\": tr"}}]}` + "\n\n"
+	fw, read := newCaptureWriter(t)
+	err := parseOpenAIStream(io.MultiReader(strings.NewReader(partial), iotest.ErrReader(errors.New("boom"))), fw, nil)
+	if err == nil {
+		t.Fatal("want read error")
+	}
+	if got := joinText(read()); got != `{"partial": tr` {
+		t.Errorf("held text lost on error: %q", got)
+	}
+}
+
+func TestParseOpenAIStream_WhitespaceOnly(t *testing.T) {
+	frames := openAIFrames(t, contentDeltas("\n"))
+	if got := joinText(frames); got != "\n" {
+		t.Errorf("text = %q, want newline", got)
+	}
+}
+
+func TestDecodeTextCall_NullArgumentsFallsBackToParameters(t *testing.T) {
+	tc, ok := decodeTextCall(raw(`{"name":"execute_shell_command","arguments":null,"parameters":{"command":"ls"}}`))
+	if !ok || string(tc.args) != `{"command":"ls"}` {
+		t.Errorf("decodeTextCall = %+v, %v", tc, ok)
+	}
+}
+
+func TestStripCodeFence(t *testing.T) {
+	for in, want := range map[string]string{
+		"```json\n{}\n```": "{}",
+		"```{}```":         "{}",
+		"```\n[]":          "[]",
+		"{}":               "{}",
+	} {
+		if got := stripCodeFence(in); got != want {
+			t.Errorf("stripCodeFence(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

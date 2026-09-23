@@ -78,6 +78,8 @@ type frameWriter struct {
 	debug     bool
 	answer    strings.Builder  // accumulated text deltas
 	toolCalls []loggedToolCall // accumulated tool calls
+
+	calls int // tool_call frames emitted this turn
 }
 
 // loggedToolCall is one tool call captured for the answer debug log.
@@ -87,12 +89,15 @@ type loggedToolCall struct {
 	Input string `json:"input"`
 }
 
-func newFrameWriter(w http.ResponseWriter) (*frameWriter, error) {
+// newFrameWriter starts the SSE response. sessionID is also sent as the
+// x-atuin-ai-session-id header so the client learns it before the first frame.
+func newFrameWriter(w http.ResponseWriter, sessionID string) (*frameWriter, error) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		return nil, fmt.Errorf("response writer does not support streaming")
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("x-atuin-ai-session-id", sessionID)
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -124,10 +129,18 @@ func (f *frameWriter) text(content string) error {
 	return f.emit("text", map[string]string{"content": content})
 }
 
+// toolCall emits one tool_call frame. Only the first call of a turn is sent:
+// Atuin executes a turn's calls concurrently against shared resources (the
+// history sqlite DB) and hangs on parallel calls. Upstreams are asked for one
+// call per turn, but Ollama ignores that, so it is enforced here; the model
+// sees the one result and re-issues the rest on its next turn.
 func (f *frameWriter) toolCall(id, name string, input json.RawMessage) error {
-	if len(input) == 0 {
-		input = json.RawMessage("{}")
+	f.calls++
+	if f.calls > 1 {
+		slog.Warn("dropping extra tool call in turn", "id", id, "name", name)
+		return nil
 	}
+	input = toolInput(input)
 	if f.debug {
 		f.toolCalls = append(f.toolCalls, loggedToolCall{ID: id, Name: name, Input: string(input)})
 	}

@@ -60,25 +60,22 @@ func TestAnthropicToOpenAIMessages(t *testing.T) {
 	}
 }
 
-// TestAnthropicToOpenAIMessages_DanglingToolCall reproduces the real failure:
-// Atuin replays a history where an assistant tool_call was never answered (a new
-// invocation started first). The OpenAI wire requires each tool_call to be
-// answered, so igor must inject a synthetic tool result before the next
-// non-tool message — otherwise Ollama models degrade and emit tool calls as text.
-func TestAnthropicToOpenAIMessages_DanglingToolCall(t *testing.T) {
-	msgs := []json.RawMessage{
+// A repaired history translates to a well-formed OpenAI sequence: every
+// tool_call is answered by a tool message before the next user message.
+func TestAnthropicToOpenAIMessages_RepairedDanglingToolCall(t *testing.T) {
+	msgs := repairToolPairing([]json.RawMessage{
 		raw(`{"role":"user","content":"how to pull a branch?"}`),
 		raw(`{"role":"assistant","content":[{"type":"tool_use","id":"call_x","name":"atuin_history","input":{"query":"git clone ssh"}}]}`),
 		raw(`{"role":"user","content":"[Note: new invocation]"}`),
 		raw(`{"role":"user","content":"how to pull a branch I created?"}`),
-	}
+	})
 
 	out, err := anthropicToOpenAIMessages("", msgs)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// user, assistant(tool_call), SYNTHETIC tool, user, user
+	// user, assistant(tool_call), synthetic tool, user, user
 	if len(out) != 5 {
 		t.Fatalf("want 5 messages (incl. synthetic tool), got %d: %+v", len(out), out)
 	}
@@ -86,26 +83,25 @@ func TestAnthropicToOpenAIMessages_DanglingToolCall(t *testing.T) {
 		t.Fatalf("assistant tool_call missing: %+v", out[1])
 	}
 	tool := out[2]
-	if tool.Role != "tool" || tool.ToolCallID != "call_x" {
+	if tool.Role != "tool" || tool.ToolCallID != "call_x" || tool.Content != interruptedToolResult {
 		t.Fatalf("expected synthetic tool result for call_x, got %+v", tool)
 	}
-	if out[3].Role != "user" || out[4].Role != "user" {
+	if out[3].Role != "user" || out[3].Content != "[Note: new invocation]" || out[4].Role != "user" {
 		t.Errorf("user messages should follow the repaired tool result: %+v", out[3:])
 	}
 }
 
-// TestRepairToolPairing_WellFormedUnchanged ensures a properly answered tool
-// call is left exactly as-is.
-func TestRepairToolPairing_WellFormedUnchanged(t *testing.T) {
-	in := []openAIMessage{
-		{Role: "user", Content: "hi"},
-		{Role: "assistant", ToolCalls: []openAIToolCall{{ID: "a"}}},
-		{Role: "tool", ToolCallID: "a", Content: "result"},
-		{Role: "assistant", Content: "done"},
+func TestAnthropicToOpenAIMessages_ToolInputNormalized(t *testing.T) {
+	out, err := anthropicToOpenAIMessages("", []json.RawMessage{
+		raw(`{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"x","input":null},{"type":"tool_use","id":"b","name":"y","input":[1]}]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	out := repairToolPairing(in)
-	if len(out) != len(in) {
-		t.Fatalf("well-formed history should be unchanged, got %d msgs: %+v", len(out), out)
+	for _, tc := range out[0].ToolCalls {
+		if tc.Function.Arguments != "{}" {
+			t.Errorf("tool_call %s arguments = %q, want {}", tc.ID, tc.Function.Arguments)
+		}
 	}
 }
 
@@ -122,10 +118,7 @@ func TestAnthropicToOpenAIMessages_NoSystem(t *testing.T) {
 // helper: count tool_result blocks answering a given id across a message.
 func answersTool(t *testing.T, rm json.RawMessage, id string) bool {
 	t.Helper()
-	var head struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
-	}
+	var head message
 	if err := json.Unmarshal(rm, &head); err != nil {
 		t.Fatalf("bad message: %v", err)
 	}
@@ -151,7 +144,7 @@ func TestRepairAnthropicToolPairing_DanglingBeforeUserPrompt(t *testing.T) {
 		raw(`{"role":"user","content":"actually never mind, do this instead"}`),
 	}
 
-	out := repairAnthropicToolPairing(msgs)
+	out := repairToolPairing(msgs)
 	if len(out) != 3 {
 		t.Fatalf("want 3 messages, got %d: %s", len(out), out)
 	}
@@ -186,7 +179,7 @@ func TestRepairAnthropicToolPairing_DanglingAtEnd(t *testing.T) {
 		raw(`{"role":"user","content":"hi"}`),
 		raw(`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_9","name":"execute_shell_command","input":{}}]}`),
 	}
-	out := repairAnthropicToolPairing(msgs)
+	out := repairToolPairing(msgs)
 	if len(out) != 3 {
 		t.Fatalf("want 3 messages, got %d: %s", len(out), out)
 	}
@@ -202,7 +195,7 @@ func TestRepairAnthropicToolPairing_PartialResults(t *testing.T) {
 		raw(`{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"x","input":{}},{"type":"tool_use","id":"b","name":"y","input":{}}]}`),
 		raw(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"done"}]}`),
 	}
-	out := repairAnthropicToolPairing(msgs)
+	out := repairToolPairing(msgs)
 	if len(out) != 2 {
 		t.Fatalf("want 2 messages, got %d: %s", len(out), out)
 	}
@@ -219,13 +212,100 @@ func TestRepairAnthropicToolPairing_NoChange(t *testing.T) {
 		raw(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}`),
 		raw(`{"role":"assistant","content":"all set"}`),
 	}
-	out := repairAnthropicToolPairing(msgs)
+	out := repairToolPairing(msgs)
 	if len(out) != len(msgs) {
 		t.Fatalf("well-formed history changed length: %d -> %d", len(msgs), len(out))
 	}
 	for i := range msgs {
 		if string(out[i]) != string(msgs[i]) {
 			t.Errorf("message %d mutated:\n  in:  %s\n  out: %s", i, msgs[i], out[i])
+		}
+	}
+}
+
+// A tool_result whose tool_use is gone (Atuin trimmed the history) must not be
+// forwarded as a tool_result — both wires reject it — but its content is kept.
+func TestRepairToolPairing_OrphanToolResult(t *testing.T) {
+	msgs := []json.RawMessage{
+		raw(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"gone","content":"old output"}]}`),
+		raw(`{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"x","input":{}}]}`),
+		raw(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"other","content":"?"},{"type":"tool_result","tool_use_id":"t1","content":"fine"}]}`),
+	}
+	out := repairToolPairing(msgs)
+	if len(out) != 3 {
+		t.Fatalf("want 3 messages, got %d: %s", len(out), out)
+	}
+	for i, id := range map[int]string{0: "gone", 2: "other"} {
+		if answersTool(t, out[i], id) {
+			t.Errorf("message %d still answers orphan %q: %s", i, id, out[i])
+		}
+	}
+	if !answersTool(t, out[2], "t1") {
+		t.Errorf("real result dropped: %s", out[2])
+	}
+	var head struct {
+		Content []anthropicBlock `json:"content"`
+	}
+	if err := json.Unmarshal(out[0], &head); err != nil {
+		t.Fatal(err)
+	}
+	if len(head.Content) != 1 || head.Content[0].Type != "text" || head.Content[0].Text != "[tool result]\nold output" {
+		t.Errorf("orphan content not kept as text: %s", out[0])
+	}
+	if string(out[1]) != string(msgs[1]) {
+		t.Errorf("untouched message mutated: %s", out[1])
+	}
+}
+
+// Atuin emits one user message per tool result and may commit trailing
+// assistant text before the results land. Both shapes must come out with the
+// results directly answering the (merged) assistant call, byte-for-byte where
+// nothing needs to change.
+func TestRepairToolPairing_AtuinSplitResults(t *testing.T) {
+	msgs := []json.RawMessage{
+		raw(`{"role":"user","content":"go"}`),
+		raw(`{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"x","input":{}},{"type":"tool_use","id":"b","name":"y","input":{}}]}`),
+		raw(`{"role":"assistant","content":"trailing text"}`),
+		raw(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"B"}]}`),
+		raw(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"A"}]}`),
+	}
+	out := repairToolPairing(msgs)
+	if len(out) != 4 {
+		t.Fatalf("want 4 messages, got %d: %s", len(out), out)
+	}
+	var head struct {
+		Content []anthropicBlock `json:"content"`
+	}
+	if err := json.Unmarshal(out[1], &head); err != nil {
+		t.Fatal(err)
+	}
+	if len(head.Content) != 3 || head.Content[2].Type != "text" || head.Content[2].Text != "trailing text" {
+		t.Errorf("assistant run not merged: %s", out[1])
+	}
+	if string(out[2]) != string(msgs[3]) || string(out[3]) != string(msgs[4]) {
+		t.Errorf("split results mutated: %s", out[2:])
+	}
+
+	oai, err := anthropicToOpenAIMessages("", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(oai) != 4 || oai[1].Content != "trailing text" || len(oai[1].ToolCalls) != 2 || oai[2].Role != "tool" || oai[3].Role != "tool" {
+		t.Errorf("OpenAI translation wrong: %+v", oai)
+	}
+}
+
+// A trailing assistant message (Atuin re-posting after tool results landed
+// before the trailing text) is a prefill and must not end in whitespace.
+func TestRepairToolPairing_TrailingAssistantTrimmed(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{`{"role":"assistant","content":"done\n\n"}`, `{"content":"done","role":"assistant"}`},
+		{`{"role":"assistant","content":[{"type":"text","text":"done "}]}`, `{"content":[{"text":"done","type":"text"}],"role":"assistant"}`},
+		{`{"role":"assistant","content":"done"}`, `{"role":"assistant","content":"done"}`},
+	} {
+		out := repairToolPairing([]json.RawMessage{raw(`{"role":"user","content":"hi"}`), raw(tc.in)})
+		if got := string(out[1]); got != tc.want {
+			t.Errorf("trailing assistant %s -> %s, want %s", tc.in, got, tc.want)
 		}
 	}
 }
