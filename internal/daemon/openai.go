@@ -3,6 +3,8 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -60,10 +62,10 @@ func (openAIProvider) Stream(ctx context.Context, c *Config, req *upstreamReques
 		body["tools"] = tools
 		body["tool_choice"] = "auto"
 		// Force one tool call per turn — see the matching note on the Anthropic
-		// path. Atuin executes a turn's tool calls client-side against a single
-		// shared resource (the history sqlite DB), and parallel calls hang it.
-		// Real OpenAI honors this; Ollama ignores unknown fields, so it's safe.
-		body["parallel_tool_calls"] = false
+		// path. Ollama ignores the field; frameWriter enforces the limit for it.
+		if supportsParallelToolCalls(req.Model) {
+			body["parallel_tool_calls"] = false
+		}
 	}
 
 	raw, err := json.Marshal(body)
@@ -104,6 +106,18 @@ func (openAIProvider) Stream(ctx context.Context, c *Config, req *upstreamReques
 	return parseOpenAIStream(resp.Body, fw, toolNames)
 }
 
+// supportsParallelToolCalls reports whether the OpenAI API accepts the
+// parallel_tool_calls parameter for model. The o-series reasoning models never
+// call tools in parallel and reject the parameter outright, even when false.
+func supportsParallelToolCalls(model string) bool {
+	for _, family := range []string{"o1", "o3", "o4"} {
+		if strings.HasPrefix(model, family) {
+			return false
+		}
+	}
+	return true
+}
+
 // --- message translation -------------------------------------------------
 
 type openAIMessage struct {
@@ -122,21 +136,6 @@ type openAIToolCall struct {
 	} `json:"function"`
 }
 
-// anthropicBlock is one element of a content-block array.
-type anthropicBlock struct {
-	Type string `json:"type"`
-	// text
-	Text string `json:"text"`
-	// tool_use
-	ID    string          `json:"id"`
-	Name  string          `json:"name"`
-	Input json.RawMessage `json:"input"`
-	// tool_result
-	ToolUseID string          `json:"tool_use_id"`
-	Content   json.RawMessage `json:"content"`
-	IsError   bool            `json:"is_error"`
-}
-
 // anthropicToOpenAIMessages converts Atuin's Anthropic-shaped messages into the
 // OpenAI chat format, prepending the system prompt as a system message.
 func anthropicToOpenAIMessages(system string, msgs []json.RawMessage) ([]openAIMessage, error) {
@@ -146,10 +145,7 @@ func anthropicToOpenAIMessages(system string, msgs []json.RawMessage) ([]openAIM
 	}
 
 	for _, rm := range msgs {
-		var head struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		}
+		var head message
 		if err := json.Unmarshal(rm, &head); err != nil {
 			return nil, fmt.Errorf("bad message: %w", err)
 		}
@@ -180,13 +176,9 @@ func anthropicToOpenAIMessages(system string, msgs []json.RawMessage) ([]openAIM
 						textParts = append(textParts, b.Text)
 					}
 				case "tool_use":
-					args := string(b.Input)
-					if strings.TrimSpace(args) == "" {
-						args = "{}"
-					}
 					tc := openAIToolCall{ID: b.ID, Type: "function"}
 					tc.Function.Name = b.Name
-					tc.Function.Arguments = args
+					tc.Function.Arguments = string(toolInput(b.Input))
 					toolCalls = append(toolCalls, tc)
 				}
 			}
@@ -222,83 +214,17 @@ func anthropicToOpenAIMessages(system string, msgs []json.RawMessage) ([]openAIM
 		}
 	}
 
-	return repairToolPairing(out), nil
-}
-
-// repairToolPairing enforces the OpenAI contract that every assistant
-// `tool_calls` entry is answered by a `tool` message with the matching id. Atuin
-// can replay a history where a tool call was never completed — e.g. the user
-// abandoned it and started a new invocation — which leaves a dangling assistant
-// tool_call. Ollama accepts the malformed sequence but the model degrades
-// (notably it starts emitting tool calls as plain text), so we inject a synthetic
-// "interrupted" tool result for any tool_call id left unanswered before the next
-// non-tool message.
-func repairToolPairing(msgs []openAIMessage) []openAIMessage {
-	out := make([]openAIMessage, 0, len(msgs))
-	var pending []string // tool_call ids still awaiting a `tool` response
-
-	flush := func() {
-		for _, id := range pending {
-			out = append(out, openAIMessage{
-				Role:       "tool",
-				ToolCallID: id,
-				Content:    "[no result: tool call was not completed]",
-			})
-		}
-		pending = nil
-	}
-
-	for _, m := range msgs {
-		if m.Role == "tool" {
-			pending = removeString(pending, m.ToolCallID)
-			out = append(out, m)
-			continue
-		}
-		// Any non-tool message must come after all outstanding tool calls are
-		// answered; stub the ones that weren't.
-		flush()
-		out = append(out, m)
-		for _, tc := range m.ToolCalls {
-			pending = append(pending, tc.ID)
-		}
-	}
-	flush() // trailing assistant tool_call with no following message
-	return out
-}
-
-func removeString(s []string, v string) []string {
-	for i, x := range s {
-		if x == v {
-			return append(s[:i], s[i+1:]...)
-		}
-	}
-	return s
-}
-
-// toolResultContent extracts a tool_result's content as a plain string. The
-// content field may be a JSON string or, defensively, an array/object.
-func toolResultContent(b anthropicBlock) string {
-	if len(b.Content) == 0 {
-		if b.IsError {
-			return "[error]"
-		}
-		return ""
-	}
-	var s string
-	if json.Unmarshal(b.Content, &s) == nil {
-		return s
-	}
-	return string(b.Content)
+	return out, nil
 }
 
 // --- stream translation --------------------------------------------------
 
 // parseOpenAIStream translates an OpenAI chat-completions SSE stream into Atuin
-// frames. Structured tool calls are accumulated by index and flushed when the
-// stream ends. Text deltas normally stream immediately, but a response that
-// *starts* like JSON is buffered: some Ollama models (e.g. qwen2.5-coder) emit
-// a tool call as plain text content with an empty tool_calls field, and we must
-// recover it as a real tool call rather than forwarding it as the answer.
+// frames. Structured tool calls are accumulated by index and emitted when the
+// stream ends. Text normally streams as it arrives, but an answer that starts
+// like JSON is held back: some Ollama models (e.g. qwen2.5-coder) emit a tool
+// call as plain content with an empty tool_calls field, and it must be
+// recovered as a real tool call rather than shown as the answer.
 func parseOpenAIStream(r io.Reader, fw *frameWriter, toolNames map[string]bool) error {
 	type acc struct {
 		id   string
@@ -306,83 +232,47 @@ func parseOpenAIStream(r io.Reader, fw *frameWriter, toolNames map[string]bool) 
 		args bytes.Buffer
 	}
 	calls := map[int]*acc{}
-
-	var buf strings.Builder // text held back because it may be a text-encoded tool call
-	var pending strings.Builder
-	decided, buffering := false, false
-
-	// onText routes a content delta: until the first non-whitespace byte we
-	// can't tell text from a JSON tool call, so we hold deltas; once decided we
-	// either stream (normal prose) or keep buffering (leading '{', '[' or fence).
-	onText := func(s string) error {
-		if s == "" {
-			return nil
-		}
-		if !decided {
-			pending.WriteString(s)
-			lead := strings.TrimLeft(pending.String(), " \t\r\n")
-			if lead == "" {
-				return nil // only whitespace so far; wait for more
-			}
-			decided = true
-			buffering = strings.HasPrefix(lead, "{") ||
-				strings.HasPrefix(lead, "[") ||
-				strings.HasPrefix(lead, "```")
-			full := pending.String()
-			pending.Reset()
-			if buffering {
-				buf.WriteString(full)
-				return nil
-			}
-			return fw.text(full)
-		}
-		if buffering {
-			buf.WriteString(s)
-			return nil
-		}
-		return fw.text(s)
-	}
+	router := textRouter{fw: fw}
 
 	flush := func() error {
+		held, err := router.finish()
+		if err != nil {
+			return err
+		}
 		idxs := make([]int, 0, len(calls))
 		for i := range calls {
 			idxs = append(idxs, i)
 		}
 		sort.Ints(idxs)
-		for _, i := range idxs {
-			c := calls[i]
-			input := json.RawMessage(bytes.TrimSpace(c.args.Bytes()))
-			if len(input) == 0 || !json.Valid(input) {
-				input = json.RawMessage("{}")
-			}
-			if err := fw.toolCall(c.id, c.name, input); err != nil {
-				return err
-			}
-		}
-		hasStructured := len(calls) > 0
+		structured := calls
 		calls = map[int]*acc{}
 
-		buffered := buf.String()
-		buf.Reset()
-		if strings.TrimSpace(buffered) == "" {
-			return nil
-		}
-		// Only reinterpret buffered text as a tool call when the model gave us
-		// no structured one; otherwise it is genuine commentary alongside a real
-		// call. parseTextToolCalls validates names against the offered tools, so
-		// an ordinary JSON answer is never mistaken for a call.
-		if !hasStructured {
-			if parsed, ok := parseTextToolCalls(buffered, toolNames); ok {
+		if strings.TrimSpace(held) != "" {
+			parsed, ok := parseTextToolCalls(held, toolNames)
+			switch {
+			case ok && len(structured) == 0:
+				prefix := textCallPrefix()
 				for i, p := range parsed {
-					if err := fw.toolCall(textCallID(i), p.name, p.args); err != nil {
+					if err := fw.toolCall(fmt.Sprintf("%s_%d", prefix, i), p.name, p.args); err != nil {
 						return err
 					}
 				}
 				return nil
+			case ok:
+				// The model echoed its structured call as content; drop the echo.
+			default:
+				if err := fw.text(held); err != nil {
+					return err
+				}
 			}
 		}
-		// Not a tool call — emit the buffered content as the answer.
-		return fw.text(buffered)
+		for _, i := range idxs {
+			c := structured[i]
+			if err := fw.toolCall(c.id, c.name, c.args.Bytes()); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	err := scanSSE(r, func(ev sseEvent) error {
@@ -419,7 +309,7 @@ func parseOpenAIStream(r io.Reader, fw *frameWriter, toolNames map[string]bool) 
 			return fw.errorFrame(chunk.Error.Message)
 		}
 		for _, ch := range chunk.Choices {
-			if err := onText(ch.Delta.Content); err != nil {
+			if err := router.write(ch.Delta.Content); err != nil {
 				return err
 			}
 			for _, tc := range ch.Delta.ToolCalls {
@@ -440,10 +330,112 @@ func parseOpenAIStream(r io.Reader, fw *frameWriter, toolNames map[string]bool) 
 		return nil
 	})
 	if err != nil {
+		// Release held text so the partial answer reaches the client ahead of
+		// the error frame, as streamed text already has.
+		if held, ferr := router.finish(); ferr == nil && held != "" {
+			_ = fw.text(held)
+		}
 		return err
 	}
 	// Flush anything not already flushed by an explicit [DONE].
 	return flush()
+}
+
+// textRouter routes content deltas: they stream straight through unless the
+// answer starts like JSON, in which case the whole answer is held so that a
+// text-encoded tool call can be recovered at the end of the stream.
+type textRouter struct {
+	fw      *frameWriter
+	pending strings.Builder // prefix seen before the stream/hold decision
+	held    strings.Builder // answer held back because it looks like JSON
+	decided bool
+	hold    bool
+}
+
+func (r *textRouter) write(s string) error {
+	if s == "" {
+		return nil
+	}
+	if r.decided {
+		if r.hold {
+			r.held.WriteString(s)
+			return nil
+		}
+		return r.fw.text(s)
+	}
+	r.pending.WriteString(s)
+	hold, decided := classifyLead(r.pending.String(), false)
+	if !decided {
+		return nil
+	}
+	return r.decide(hold)
+}
+
+func (r *textRouter) decide(hold bool) error {
+	r.decided, r.hold = true, hold
+	s := r.pending.String()
+	r.pending.Reset()
+	if hold {
+		r.held.WriteString(s)
+		return nil
+	}
+	return r.fw.text(s)
+}
+
+// finish ends the stream: an undecided prefix is streamed as text, and the
+// held answer, if any, is returned for the caller to interpret.
+func (r *textRouter) finish() (string, error) {
+	if !r.decided {
+		hold, _ := classifyLead(r.pending.String(), true)
+		if err := r.decide(hold); err != nil {
+			return "", err
+		}
+	}
+	s := r.held.String()
+	r.held.Reset()
+	return s, nil
+}
+
+// classifyLead inspects the start of an answer and reports whether it should
+// be held (it may be a text-encoded tool call: bare JSON, or JSON inside a
+// ```/```json fence) and whether enough has been seen to decide. Tokenizers
+// split "```" and its language tag across deltas, so the decision waits for
+// the first byte after the fence opener; final forces a decision at stream end.
+func classifyLead(s string, final bool) (hold, decided bool) {
+	lead := strings.TrimLeft(s, " \t\r\n")
+	switch {
+	case lead == "", strings.HasPrefix("```", lead):
+		return false, final
+	case !strings.HasPrefix(lead, "```"):
+		return lead[0] == '{' || lead[0] == '[', true
+	}
+	tag, body, complete := fenceOpener(lead[3:])
+	if !complete {
+		return false, final
+	}
+	if tag != "" && tag != "json" {
+		return false, true
+	}
+	body = strings.TrimLeft(body, " \t\r\n")
+	if body == "" {
+		return false, final
+	}
+	return body[0] == '{' || body[0] == '[', true
+}
+
+// fenceOpener splits what follows a ``` into its language tag and the body.
+// complete is false while the tag may still be streaming (no byte after it).
+func fenceOpener(s string) (tag, body string, complete bool) {
+	i := 0
+	for i < len(s) && isTagByte(s[i]) {
+		i++
+	}
+	return s[:i], s[i:], i < len(s)
+}
+
+func isTagByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		c == '_' || c == '-' || c == '+' || c == '#'
 }
 
 // textToolCall is a tool call recovered from a model's plain-text content.
@@ -452,16 +444,21 @@ type textToolCall struct {
 	args json.RawMessage
 }
 
-func textCallID(i int) string {
-	return fmt.Sprintf("call_text_%d", i)
+// textCallPrefix returns a fresh id prefix for recovered calls. Atuin replays
+// ids in history, so they must not repeat across turns.
+func textCallPrefix() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:]) // crypto/rand.Read never returns an error on supported platforms
+	return "call_text_" + hex.EncodeToString(b[:])
 }
 
 // parseTextToolCalls detects a tool call that a model emitted as plain text
 // instead of via the OpenAI tool_calls field — the failure mode Ollama exhibits
 // with models like qwen2.5-coder. It accepts a bare object, a fenced block, an
-// array, or a {"tool_calls":[...]} wrapper, and only succeeds when every decoded
-// call names a tool that was actually offered, so a genuine JSON answer is never
-// mistaken for a tool call.
+// array, or a {"tool_calls":[...]} wrapper. It succeeds only when every
+// decoded object is shaped exactly like a call (see decodeTextCall) and names
+// a tool that was offered, so a JSON answer, or a JSON description of the
+// tools, is not mistaken for a call.
 func parseTextToolCalls(text string, known map[string]bool) ([]textToolCall, bool) {
 	s := stripCodeFence(strings.TrimSpace(text))
 	if s == "" {
@@ -501,73 +498,89 @@ func parseTextToolCalls(text string, known map[string]bool) ([]textToolCall, boo
 	return out, true
 }
 
+// callKeys are the only keys a text-encoded call object may carry. Any other
+// key (description, note, ...) marks the object as prose about a tool, not a
+// call.
+var callKeys = map[string]bool{
+	"name": true, "arguments": true, "parameters": true, "function": true,
+	"id": true, "type": true, "index": true,
+}
+
 // decodeTextCall pulls a name and arguments out of one candidate object,
 // tolerating the "arguments"/"parameters" and nested "function" shapes various
-// models produce.
+// models produce. The arguments must be present as a JSON object.
 func decodeTextCall(raw json.RawMessage) (textToolCall, bool) {
-	var obj struct {
-		Name       string          `json:"name"`
-		Arguments  json.RawMessage `json:"arguments"`
-		Parameters json.RawMessage `json:"parameters"`
-		Function   *struct {
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-		} `json:"function"`
+	obj, ok := callObject(raw)
+	if !ok {
+		return textToolCall{}, false
 	}
+	if fn, present := obj["function"]; present {
+		inner, ok := callObject(fn)
+		if !ok {
+			return textToolCall{}, false
+		}
+		for k, v := range inner {
+			obj[k] = v
+		}
+	}
+	var name string
+	if json.Unmarshal(obj["name"], &name) != nil || name == "" {
+		return textToolCall{}, false
+	}
+	for _, key := range []string{"arguments", "parameters"} {
+		if args, ok := jsonObject(obj[key]); ok {
+			return textToolCall{name: name, args: args}, true
+		}
+	}
+	return textToolCall{}, false
+}
+
+// callObject decodes raw as an object whose keys are all call keys.
+func callObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	var obj map[string]json.RawMessage
 	if json.Unmarshal(raw, &obj) != nil {
-		return textToolCall{}, false
+		return nil, false
 	}
-	name, args := obj.Name, obj.Arguments
-	if obj.Function != nil {
-		if obj.Function.Name != "" {
-			name = obj.Function.Name
-		}
-		if len(obj.Function.Arguments) > 0 {
-			args = obj.Function.Arguments
+	for k := range obj {
+		if !callKeys[k] {
+			return nil, false
 		}
 	}
-	if len(args) == 0 {
-		args = obj.Parameters
-	}
-	if name == "" {
-		return textToolCall{}, false
-	}
-	return textToolCall{name: name, args: normalizeArgs(args)}, true
+	return obj, true
 }
 
-// normalizeArgs returns a valid JSON object for the call input. Arguments may
-// arrive as a JSON object, or as a JSON string that itself holds JSON (some
-// models double-encode); anything else degrades to "{}".
-func normalizeArgs(raw json.RawMessage) json.RawMessage {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return json.RawMessage("{}")
-	}
-	if trimmed[0] == '"' {
+// jsonObject returns raw as a JSON object if it is one, unwrapping a JSON
+// string that itself holds an object (some models double-encode arguments).
+func jsonObject(raw json.RawMessage) (json.RawMessage, bool) {
+	b := bytes.TrimSpace(raw)
+	if len(b) > 0 && b[0] == '"' {
 		var s string
-		if json.Unmarshal(trimmed, &s) == nil {
-			inner := strings.TrimSpace(s)
-			if inner != "" && json.Valid([]byte(inner)) {
-				return json.RawMessage(inner)
-			}
-			return json.RawMessage("{}")
+		if json.Unmarshal(b, &s) != nil {
+			return nil, false
 		}
+		b = []byte(strings.TrimSpace(s))
 	}
-	if !json.Valid(trimmed) {
-		return json.RawMessage("{}")
+	if len(b) == 0 || b[0] != '{' || !json.Valid(b) {
+		return nil, false
 	}
-	return trimmed
+	return b, true
 }
 
-// stripCodeFence removes a leading ```lang fence and its closing ``` if present.
+// toolInput normalizes a tool call's input to a JSON object; anything else
+// (empty, invalid, or a non-object value) degrades to {}.
+func toolInput(raw json.RawMessage) json.RawMessage {
+	if obj, ok := jsonObject(raw); ok {
+		return obj
+	}
+	return json.RawMessage("{}")
+}
+
+// stripCodeFence removes a ```lang opener and its closing ``` if present.
 func stripCodeFence(s string) string {
 	if !strings.HasPrefix(s, "```") {
 		return s
 	}
-	s = strings.TrimPrefix(s, "```")
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		s = s[i+1:] // drop the optional language tag on the fence line
-	}
+	_, s, _ = fenceOpener(s[3:])
 	s = strings.TrimRight(s, " \t\r\n")
 	s = strings.TrimSuffix(s, "```")
 	return strings.TrimSpace(s)

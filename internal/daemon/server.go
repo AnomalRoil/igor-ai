@@ -75,18 +75,18 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		MaxTokens: s.cfg.MaxTokens,
 		System:    system,
 		Tools:     tools,
-		Messages:  req.Messages,
+		Messages:  repairToolPairing(req.Messages),
 	}
 
+	sessionID := sessionIDFor(req)
+
 	// From here on we stream, so failures are reported as `error` frames.
-	fw, err := newFrameWriter(w)
+	fw, err := newFrameWriter(w, sessionID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	fw.debug = s.cfg.Debug
-
-	sessionID := sessionIDFor(req)
 
 	if err := s.provider.Stream(r.Context(), s.cfg, upstream, fw); err != nil {
 		slog.Error("stream error", "invocation", req.InvocationID, "err", err)

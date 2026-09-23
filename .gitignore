@@ -1,6 +1,6 @@
-# Compiled binary (built from ./cmd/igor-ai)
-/igor-ai
-igor-ai.exe
+# Compiled binary (built from ./cmd/igor)
+/igor
+igor.exe
 
 # Test / coverage output
 coverage.out
