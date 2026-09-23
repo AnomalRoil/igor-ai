@@ -89,6 +89,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	fw.debug = s.cfg.Debug
 
 	if err := s.provider.Stream(r.Context(), s.cfg, upstream, fw); err != nil {
+		if r.Context().Err() != nil {
+			slog.Info("client disconnected", "invocation", req.InvocationID)
+			return
+		}
 		slog.Error("stream error", "invocation", req.InvocationID, "err", err)
 		_ = fw.errorFrame(err.Error())
 		return

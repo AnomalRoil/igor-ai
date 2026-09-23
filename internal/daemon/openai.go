@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"sort"
 	"strings"
 )
 
@@ -78,32 +77,23 @@ func (openAIProvider) Stream(ctx context.Context, c *Config, req *upstreamReques
 			"url", c.BaseURL+"/v1/chat/completions", "body", string(raw))
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/chat/completions", bytes.NewReader(raw))
+	header := http.Header{}
+	header.Set("content-type", "application/json")
+	if c.APIKey != "" {
+		header.Set("authorization", "Bearer "+c.APIKey)
+	}
+	stream, err := postStream(ctx, c, c.BaseURL+"/v1/chat/completions", raw, header)
 	if err != nil {
 		return err
 	}
-	httpReq.Header.Set("content-type", "application/json")
-	if c.APIKey != "" {
-		httpReq.Header.Set("authorization", "Bearer "+c.APIKey)
-	}
-
-	resp, err := httpClient.Do(httpReq)
-	if err != nil {
-		return fmt.Errorf("upstream request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return fmt.Errorf("upstream returned %d: %s", resp.StatusCode, string(b))
-	}
+	defer func() { _ = stream.Close() }()
 
 	toolNames := make(map[string]bool, len(req.Tools))
 	for _, t := range req.Tools {
 		toolNames[t.Name] = true
 	}
 
-	return parseOpenAIStream(resp.Body, fw, toolNames)
+	return parseOpenAIStream(stream, fw, toolNames)
 }
 
 // supportsParallelToolCalls reports whether the OpenAI API accepts the
@@ -220,60 +210,22 @@ func anthropicToOpenAIMessages(system string, msgs []json.RawMessage) ([]openAIM
 // --- stream translation --------------------------------------------------
 
 // parseOpenAIStream translates an OpenAI chat-completions SSE stream into Atuin
-// frames. Structured tool calls are accumulated by index and emitted when the
-// stream ends. Text normally streams as it arrives, but an answer that starts
-// like JSON is held back: some Ollama models (e.g. qwen2.5-coder) emit a tool
-// call as plain content with an empty tool_calls field, and it must be
-// recovered as a real tool call rather than shown as the answer.
+// frames. Structured tool calls are accumulated and emitted when the stream
+// ends. Text normally streams as it arrives, but an answer that starts like
+// JSON is held back: some Ollama models (e.g. qwen2.5-coder) emit a tool call
+// as plain content with an empty tool_calls field, and it must be recovered as
+// a real tool call rather than shown as the answer.
 func parseOpenAIStream(r io.Reader, fw *frameWriter, toolNames map[string]bool) error {
 	type acc struct {
 		id   string
 		name string
 		args bytes.Buffer
 	}
-	calls := map[int]*acc{}
+	var calls []*acc
+	byIndex := map[int]*acc{}
 	router := textRouter{fw: fw}
-
-	flush := func() error {
-		held, err := router.finish()
-		if err != nil {
-			return err
-		}
-		idxs := make([]int, 0, len(calls))
-		for i := range calls {
-			idxs = append(idxs, i)
-		}
-		sort.Ints(idxs)
-		structured := calls
-		calls = map[int]*acc{}
-
-		if strings.TrimSpace(held) != "" {
-			parsed, ok := parseTextToolCalls(held, toolNames)
-			switch {
-			case ok && len(structured) == 0:
-				prefix := textCallPrefix()
-				for i, p := range parsed {
-					if err := fw.toolCall(fmt.Sprintf("%s_%d", prefix, i), p.name, p.args); err != nil {
-						return err
-					}
-				}
-				return nil
-			case ok:
-				// The model echoed its structured call as content; drop the echo.
-			default:
-				if err := fw.text(held); err != nil {
-					return err
-				}
-			}
-		}
-		for _, i := range idxs {
-			c := structured[i]
-			if err := fw.toolCall(c.id, c.name, c.args.Bytes()); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
+	var finishReason string
+	sawDone := false
 
 	err := scanSSE(r, func(ev sseEvent) error {
 		data := strings.TrimSpace(ev.Data)
@@ -281,7 +233,8 @@ func parseOpenAIStream(r io.Reader, fw *frameWriter, toolNames map[string]bool) 
 			return nil
 		}
 		if data == "[DONE]" {
-			return flush()
+			sawDone = true
+			return nil
 		}
 		var chunk struct {
 			Choices []struct {
@@ -306,17 +259,23 @@ func parseOpenAIStream(r io.Reader, fw *frameWriter, toolNames map[string]bool) 
 			return nil
 		}
 		if chunk.Error != nil {
-			return fw.errorFrame(chunk.Error.Message)
+			return fmt.Errorf("upstream stream error: %s", chunk.Error.Message)
 		}
 		for _, ch := range chunk.Choices {
+			if ch.FinishReason != nil && *ch.FinishReason != "" {
+				finishReason = *ch.FinishReason
+			}
 			if err := router.write(ch.Delta.Content); err != nil {
 				return err
 			}
 			for _, tc := range ch.Delta.ToolCalls {
-				c := calls[tc.Index]
-				if c == nil {
+				c := byIndex[tc.Index]
+				// Some servers send every call at index 0; a new id there
+				// starts a new call.
+				if c == nil || tc.ID != "" && c.id != "" && tc.ID != c.id {
 					c = &acc{}
-					calls[tc.Index] = c
+					byIndex[tc.Index] = c
+					calls = append(calls, c)
 				}
 				if tc.ID != "" {
 					c.id = tc.ID
@@ -329,16 +288,55 @@ func parseOpenAIStream(r io.Reader, fw *frameWriter, toolNames map[string]bool) 
 		}
 		return nil
 	})
+	held, ferr := router.finish()
 	if err != nil {
 		// Release held text so the partial answer reaches the client ahead of
 		// the error frame, as streamed text already has.
-		if held, ferr := router.finish(); ferr == nil && held != "" {
+		if ferr == nil && held != "" {
 			_ = fw.text(held)
 		}
 		return err
 	}
-	// Flush anything not already flushed by an explicit [DONE].
-	return flush()
+	if ferr != nil {
+		return ferr
+	}
+	switch {
+	case finishReason == "length" && (len(calls) > 0 || strings.TrimSpace(held) != ""):
+		return errTruncated
+	case !sawDone && finishReason == "":
+		return errUnterminated
+	}
+
+	if strings.TrimSpace(held) != "" {
+		parsed, ok := parseTextToolCalls(held, toolNames)
+		switch {
+		case ok && len(calls) == 0:
+			prefix := callIDPrefix()
+			for i, p := range parsed {
+				if err := fw.toolCall(fmt.Sprintf("%s_%d", prefix, i), p.name, p.args); err != nil {
+					return err
+				}
+			}
+			return nil
+		case ok:
+			// The model echoed its structured call as content; drop the echo.
+		default:
+			if err := fw.text(held); err != nil {
+				return err
+			}
+		}
+	}
+	prefix := callIDPrefix()
+	for i, c := range calls {
+		// Atuin keys calls by id, and history repair skips empty ids.
+		if c.id == "" {
+			c.id = fmt.Sprintf("%s_%d", prefix, i)
+		}
+		if err := fw.toolCall(c.id, c.name, c.args.Bytes()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // textRouter routes content deltas: they stream straight through unless the
@@ -377,6 +375,9 @@ func (r *textRouter) decide(hold bool) error {
 	r.pending.Reset()
 	if hold {
 		r.held.WriteString(s)
+		return nil
+	}
+	if s == "" {
 		return nil
 	}
 	return r.fw.text(s)
@@ -444,12 +445,12 @@ type textToolCall struct {
 	args json.RawMessage
 }
 
-// textCallPrefix returns a fresh id prefix for recovered calls. Atuin replays
-// ids in history, so they must not repeat across turns.
-func textCallPrefix() string {
+// callIDPrefix returns a fresh prefix for ids igor assigns to calls. Atuin
+// replays ids in history, so they must not repeat across turns.
+func callIDPrefix() string {
 	var b [4]byte
 	_, _ = rand.Read(b[:]) // crypto/rand.Read never returns an error on supported platforms
-	return "call_text_" + hex.EncodeToString(b[:])
+	return "call_igor_" + hex.EncodeToString(b[:])
 }
 
 // parseTextToolCalls detects a tool call that a model emitted as plain text

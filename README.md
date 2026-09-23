@@ -156,7 +156,7 @@ model   = "hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0"
 # api_key       = "sk-..."     # for the anthropic / openai backends
 # listen        = "127.0.0.1:8788"
 # base_url      = "..."        # override the upstream base URL
-# max_tokens    = 4096
+# max_tokens    = 16384
 # incoming_token = "..."       # require this bearer token from Atuin
 # debug         = true         # log upstream requests and answers
 ```
@@ -180,7 +180,7 @@ Every `[ai.igor]` key has an env-var equivalent that overrides it:
 | `IGOR_LISTEN` | `listen` | from endpoint, else `127.0.0.1:8788` | Bind address |
 | `IGOR_API_KEY` | `api_key` | — | Key for the `anthropic` / `openai` backends |
 | `IGOR_BASE_URL` | `base_url` | per-backend | Override the upstream base URL |
-| `IGOR_MAX_TOKENS` | `max_tokens` | `4096` | Max response tokens |
+| `IGOR_MAX_TOKENS` | `max_tokens` | `16384` | Max response tokens |
 | `IGOR_INCOMING_TOKEN` | `incoming_token` | — | If set, require this bearer token from Atuin |
 | `IGOR_DEBUG` | `debug` | `false` | Verbose logging: full upstream request body and assembled answer per turn |
 
