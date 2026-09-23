@@ -18,7 +18,7 @@ import (
 //
 // Atuin runs the agentic loop client-side: after a `done` that contained tool
 // calls, the CLI executes those tools locally and issues a brand-new request
-// with the tool results appended to `messages`. That makes igor-ai stateless
+// with the tool results appended to `messages`. That makes igor stateless
 // per request — we never execute tools ourselves, we just translate one LLM
 // turn.
 
@@ -40,7 +40,7 @@ type chatRequest struct {
 	Config chatConfig `json:"config"`
 	// InvocationID is an opaque id for this invocation (echoed for tracing).
 	InvocationID string `json:"invocation_id"`
-	// SessionID, when present, ties this turn to a prior conversation. igor-ai
+	// SessionID, when present, ties this turn to a prior conversation. igor
 	// is stateless so it simply echoes it back in the `done` frame.
 	SessionID string `json:"session_id"`
 }

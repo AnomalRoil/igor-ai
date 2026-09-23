@@ -164,7 +164,7 @@ data: [DONE]
 
 // TestParseOpenAIStream_TextEncodedToolCall reproduces the Ollama/qwen2.5-coder
 // failure: the model streams a tool call as plain-text JSON content with an
-// empty tool_calls field. igor-ai must recover it as a real tool_call rather
+// empty tool_calls field. igor must recover it as a real tool_call rather
 // than forwarding it as the assistant's answer.
 func TestParseOpenAIStream_TextEncodedToolCall(t *testing.T) {
 	stream := `data: {"choices":[{"delta":{"role":"assistant","content":"{\"name\": \"execute_shell_command\", \"arguments\": {\"command\": \"docker ps -a\"}}"},"finish_reason":null}]}

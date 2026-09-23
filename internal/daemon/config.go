@@ -71,7 +71,7 @@ const (
 	defaultOllamaMdl  = "hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0"
 )
 
-// atuinConfig is the subset of Atuin's config.toml that igor-ai reads. Atuin
+// atuinConfig is the subset of Atuin's config.toml that igor reads. Atuin
 // does not use `deny_unknown_fields`, so the nested `[ai.igor]` table is
 // ignored by Atuin itself while letting users keep all configuration in one
 // place.

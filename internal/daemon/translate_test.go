@@ -63,7 +63,7 @@ func TestAnthropicToOpenAIMessages(t *testing.T) {
 // TestAnthropicToOpenAIMessages_DanglingToolCall reproduces the real failure:
 // Atuin replays a history where an assistant tool_call was never answered (a new
 // invocation started first). The OpenAI wire requires each tool_call to be
-// answered, so igor-ai must inject a synthetic tool result before the next
+// answered, so igor must inject a synthetic tool result before the next
 // non-tool message — otherwise Ollama models degrade and emit tool calls as text.
 func TestAnthropicToOpenAIMessages_DanglingToolCall(t *testing.T) {
 	msgs := []json.RawMessage{

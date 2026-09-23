@@ -1,4 +1,4 @@
-# igor-ai
+# igor
 
 A thin daemon that lets [Atuin AI](https://github.com/atuinsh/atuin) talk to a
 local [Ollama](https://ollama.com) instance (the default), the
@@ -8,17 +8,17 @@ Anthropic or OpenAI APIs — without an Atuin Hub account.
 ## Why
 
 Atuin AI's CLI speaks a custom "hub" protocol (an SSE stream on
-`POST /api/cli/chat`); it does not speak the Anthropic or OpenAI API. igor-ai
+`POST /api/cli/chat`); it does not speak the Anthropic or OpenAI API. igor
 terminates that protocol, translates one assistant turn to whichever upstream
 you configure, and streams the result back in Atuin's frame format.
 
 Atuin runs the tool/agent loop **client-side**: after a turn that contains tool
 calls, the CLI executes those tools locally and re-issues the request with the
-results appended. So igor-ai is stateless per request — it never executes tools,
+results appended. So igor is stateless per request — it never executes tools,
 it just translates a single LLM turn.
 
 ```
-Atuin AI CLI ──/api/cli/chat (hub SSE)──▶ igor-ai ──┬─▶ Ollama (default, local models, no key)
+Atuin AI CLI ──/api/cli/chat (hub SSE)──▶ igor ──┬─▶ Ollama (default, local models, no key)
                                                      ├─▶ exe.dev gateway (no key)
                                                      ├─▶ Anthropic Messages API
                                                      └─▶ OpenAI Chat Completions API
@@ -27,8 +27,12 @@ Atuin AI CLI ──/api/cli/chat (hub SSE)──▶ igor-ai ──┬─▶ Olla
 ## Install / run
 
 ```sh
-go build -o igor-ai ./cmd/igor-ai
-./igor-ai
+go build -o igor ./cmd/igor
+./igor
+```
+or using `go install`:
+```sh
+go install github.com/AnomalRoil/igor-ai/cmd/igor@latest
 ```
 
 By default it listens on `127.0.0.1:8788` and talks to a local Ollama instance
@@ -45,20 +49,20 @@ an exe.dev VM, where the gateway authenticates the VM), set `IGOR_BACKEND=gatewa
 
 ## Run in the background
 
-igor-ai is a long-lived daemon, so you'll usually want it running in the
+igor is a long-lived daemon, so you'll usually want it running in the
 background and surviving logout/reboot. Pick whichever fits your machine.
 
 ### systemd (Linux)
 
-Drop a user service at `~/.config/systemd/user/igor-ai.service`:
+Drop a user service at `~/.config/systemd/user/igor.service`:
 
 ```ini
 [Unit]
-Description=igor-ai — Atuin AI ↔ local/upstream LLM bridge
+Description=igor — Atuin AI ↔ local/upstream LLM bridge
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/bin/igor-ai
+ExecStart=%h/.local/bin/igor
 Restart=on-failure
 # Configure via env here, or rely on ~/.config/atuin/config.toml
 # Environment=IGOR_BACKEND=gateway
@@ -71,19 +75,19 @@ WantedBy=default.target
 Then install the binary somewhere stable, enable, and start it:
 
 ```sh
-go build -o ~/.local/bin/igor-ai ./cmd/igor-ai
+go build -o ~/.local/bin/igor ./cmd/igor
 systemctl --user daemon-reload
-systemctl --user enable --now igor-ai
+systemctl --user enable --now igor
 # survive logout (start at boot, no active session needed):
 loginctl enable-linger "$USER"
 
-systemctl --user status igor-ai      # check it's running
-journalctl --user -u igor-ai -f      # follow logs
+systemctl --user status igor      # check it's running
+journalctl --user -u igor -f      # follow logs
 ```
 
 ### launchd (macOS)
 
-Create `~/Library/LaunchAgents/dev.exe.igor-ai.plist`:
+Create `~/Library/LaunchAgents/dev.exe.igor.plist`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -91,19 +95,19 @@ Create `~/Library/LaunchAgents/dev.exe.igor-ai.plist`:
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key>            <string>dev.exe.igor-ai</string>
-  <key>ProgramArguments</key> <array><string>/usr/local/bin/igor-ai</string></array>
+  <key>Label</key>            <string>dev.exe.igor</string>
+  <key>ProgramArguments</key> <array><string>/usr/local/bin/igor</string></array>
   <key>RunAtLoad</key>        <true/>
   <key>KeepAlive</key>        <true/>
-  <key>StandardOutPath</key>  <string>/tmp/igor-ai.log</string>
-  <key>StandardErrorPath</key><string>/tmp/igor-ai.log</string>
+  <key>StandardOutPath</key>  <string>/tmp/igor.log</string>
+  <key>StandardErrorPath</key><string>/tmp/igor.log</string>
 </dict>
 </plist>
 ```
 
 ```sh
-go build -o /usr/local/bin/igor-ai ./cmd/igor-ai
-launchctl load ~/Library/LaunchAgents/dev.exe.igor-ai.plist
+go build -o /usr/local/bin/igor ./cmd/igor
+launchctl load ~/Library/LaunchAgents/dev.exe.igor.plist
 ```
 
 ### nohup (quick and dirty)
@@ -111,7 +115,7 @@ launchctl load ~/Library/LaunchAgents/dev.exe.igor-ai.plist
 No supervisor, won't restart on crash or reboot — fine for a quick try:
 
 ```sh
-nohup ./igor-ai > igor-ai.log 2>&1 &
+nohup ./igor > igor.log 2>&1 &
 ```
 
 ## Point Atuin at it
@@ -125,12 +129,12 @@ api_token = "local"   # any non-empty value; this bypasses Atuin Hub login
 ```
 
 Setting `api_token` makes the Atuin CLI send it as a bearer token and skip the
-Hub OAuth flow entirely. igor-ai ignores the value unless you set
+Hub OAuth flow entirely. igor ignores the value unless you set
 `IGOR_INCOMING_TOKEN` (see below).
 
 ## Configuration
 
-igor-ai can be configured two ways, merged in increasing order of precedence:
+igor can be configured two ways, merged in increasing order of precedence:
 
 1. **Backend preset defaults**
 2. **Atuin's own `config.toml`** — an `[ai.igor]` table (see below)
@@ -157,11 +161,11 @@ model   = "hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0"
 # debug         = true         # log upstream requests and answers
 ```
 
-igor-ai reads `[ai].endpoint` to **derive its own listen address**, so the two
-can't drift — set the endpoint once and igor-ai binds the matching host:port
+igor reads `[ai].endpoint` to **derive its own listen address**, so the two
+can't drift — set the endpoint once and igor binds the matching host:port
 (override with `[ai.igor].listen` or `IGOR_LISTEN` if you want them to differ).
 
-igor-ai finds the file the same way Atuin does: `$ATUIN_CONFIG_DIR/config.toml`,
+igor finds the file the same way Atuin does: `$ATUIN_CONFIG_DIR/config.toml`,
 then `$XDG_CONFIG_HOME/atuin/config.toml`, then `~/.config/atuin/config.toml`
 (or set `IGOR_ATUIN_CONFIG` to point at it explicitly). A missing file is fine.
 
@@ -199,16 +203,16 @@ For the direct backends the key may also come from `ANTHROPIC_API_KEY` /
 
 ```sh
 # default: local Ollama with the bundled default model (no flags needed)
-./igor-ai
+./igor
 
 # a different local Ollama model
-IGOR_MODEL=qwen2.5-coder ./igor-ai
+IGOR_MODEL=qwen2.5-coder ./igor
 
 # exe.dev gateway with a specific Claude model
-IGOR_BACKEND=gateway IGOR_MODEL=claude-opus-4-8 ./igor-ai
+IGOR_BACKEND=gateway IGOR_MODEL=claude-opus-4-8 ./igor
 
 # your own OpenAI key
-IGOR_BACKEND=openai IGOR_API_KEY=sk-... IGOR_MODEL=gpt-4o ./igor-ai
+IGOR_BACKEND=openai IGOR_API_KEY=sk-... IGOR_MODEL=gpt-4o ./igor
 ```
 
 > For the `ollama` backend, pick a model that supports tool calling (e.g. the
@@ -222,13 +226,13 @@ See the [gateway model list](https://exe.dev/llm-gateway-models) for valid ids.
 
 ### Debugging
 
-igor-ai logs to stderr via `slog`. Set `IGOR_DEBUG=true` (or `debug = true` in
+igor logs to stderr via `slog`. Set `IGOR_DEBUG=true` (or `debug = true` in
 `[ai.igor]`) to raise the level to `DEBUG`, which logs, for every turn, the full
 upstream request body sent to the provider and the assembled assistant answer
 (text plus any tool calls) — so you can see exactly what goes out and comes back.
 
 ```sh
-IGOR_DEBUG=true ./igor-ai
+IGOR_DEBUG=true ./igor
 ```
 
 > Debug logs include prompts, message history and tool inputs in full. Keep it
@@ -251,4 +255,4 @@ The suite covers SSE parsing, tool-schema contracts, Anthropic↔OpenAI message
 translation, and end-to-end `/api/cli/chat` flows against mock upstreams (both
 dialects). The Atuin repo carries matching contract tests
 (`crates/atuin-ai/src/tui/state.rs`, module `igor_contract_tests`) that pin the
-request wire format igor-ai depends on.
+request wire format igor depends on.

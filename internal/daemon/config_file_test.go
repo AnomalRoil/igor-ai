@@ -10,7 +10,7 @@ import (
 
 const sampleAtuinConfig = `
 # A user's normal Atuin config. The [ai.igor] table is ignored by Atuin
-# itself (no deny_unknown_fields) but read by igor-ai.
+# itself (no deny_unknown_fields) but read by igor.
 [ai]
 enabled = true
 endpoint = "http://127.0.0.1:8790"

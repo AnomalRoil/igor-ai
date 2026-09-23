@@ -6,7 +6,7 @@ import (
 )
 
 // buildSystemPrompt constructs the system prompt for a turn. Atuin's real hub
-// supplies its own system prompt server-side; igor-ai is that hub now, so we
+// supplies its own system prompt server-side; igor is that hub now, so we
 // provide an equivalent one tuned for a shell assistant that drives the
 // client-side tools.
 func buildSystemPrompt(ctx clientContext, tools []tool, skills []skillSummary, overflow string) string {

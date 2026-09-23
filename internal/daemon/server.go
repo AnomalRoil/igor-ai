@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// Server is the igor-ai HTTP daemon.
+// Server is the igor HTTP daemon.
 type Server struct {
 	cfg      *Config
 	provider provider
@@ -35,7 +35,7 @@ func (s *Server) Handler() http.Handler {
 
 // Run starts the daemon and blocks.
 func (s *Server) Run() error {
-	slog.Info("igor-ai listening",
+	slog.Info("igor listening",
 		"addr", s.cfg.Listen, "wire", s.cfg.Wire, "base", s.cfg.BaseURL,
 		"model", s.cfg.Model, "debug", s.cfg.Debug)
 	return http.ListenAndServe(s.cfg.Listen, s.Handler())
@@ -104,7 +104,7 @@ func (s *Server) authorized(r *http.Request) bool {
 }
 
 // sessionIDFor returns a stable session id to echo in the done frame. Atuin
-// persists it and replays it on the next turn; igor-ai is stateless so any
+// persists it and replays it on the next turn; igor is stateless so any
 // stable value works. We prefer the client-supplied id, then the invocation id.
 func sessionIDFor(req chatRequest) string {
 	if req.SessionID != "" {
