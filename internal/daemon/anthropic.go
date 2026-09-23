@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -62,28 +63,19 @@ func (anthropicProvider) Stream(ctx context.Context, c *Config, req *upstreamReq
 			"url", c.BaseURL+"/v1/messages", "body", string(raw))
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/messages", bytes.NewReader(raw))
+	header := http.Header{}
+	header.Set("content-type", "application/json")
+	header.Set("anthropic-version", c.AnthropicVersion)
+	if c.APIKey != "" {
+		header.Set("x-api-key", c.APIKey)
+	}
+	stream, err := postStream(ctx, c, c.BaseURL+"/v1/messages", raw, header)
 	if err != nil {
 		return err
 	}
-	httpReq.Header.Set("content-type", "application/json")
-	httpReq.Header.Set("anthropic-version", c.AnthropicVersion)
-	if c.APIKey != "" {
-		httpReq.Header.Set("x-api-key", c.APIKey)
-	}
+	defer func() { _ = stream.Close() }()
 
-	resp, err := httpClient.Do(httpReq)
-	if err != nil {
-		return fmt.Errorf("upstream request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return fmt.Errorf("upstream returned %d: %s", resp.StatusCode, string(b))
-	}
-
-	return parseAnthropicStream(resp.Body, fw)
+	return parseAnthropicStream(stream, fw)
 }
 
 // toolAccum accumulates a streaming tool_use content block.
@@ -94,12 +86,15 @@ type toolAccum struct {
 }
 
 // parseAnthropicStream translates an Anthropic SSE stream into Atuin frames.
-// Exposed (unexported but package-visible) so tests can drive it directly.
+// Tool calls are held until the stop reason is known, so that a call cut off
+// by max_tokens is reported as an error rather than sent with broken input.
 func parseAnthropicStream(r io.Reader, fw *frameWriter) error {
-	// index -> in-flight tool_use block
-	tools := map[int]*toolAccum{}
+	open := map[int]*toolAccum{} // in-flight tool_use blocks by index
+	var complete []*toolAccum
+	var stopReason string
+	stopped := false
 
-	return scanSSE(r, func(ev sseEvent) error {
+	err := scanSSE(r, func(ev sseEvent) error {
 		switch ev.Event {
 		case "content_block_start":
 			var p struct {
@@ -114,7 +109,7 @@ func parseAnthropicStream(r io.Reader, fw *frameWriter) error {
 				return nil // tolerate unknown payloads
 			}
 			if p.ContentBlock.Type == "tool_use" {
-				tools[p.Index] = &toolAccum{id: p.ContentBlock.ID, name: p.ContentBlock.Name}
+				open[p.Index] = &toolAccum{id: p.ContentBlock.ID, name: p.ContentBlock.Name}
 			}
 		case "content_block_delta":
 			var p struct {
@@ -131,12 +126,10 @@ func parseAnthropicStream(r io.Reader, fw *frameWriter) error {
 			switch p.Delta.Type {
 			case "text_delta":
 				if p.Delta.Text != "" {
-					if err := fw.text(p.Delta.Text); err != nil {
-						return err
-					}
+					return fw.text(p.Delta.Text)
 				}
 			case "input_json_delta":
-				if t := tools[p.Index]; t != nil {
+				if t := open[p.Index]; t != nil {
 					t.input.WriteString(p.Delta.PartialJSON)
 				}
 			}
@@ -147,12 +140,21 @@ func parseAnthropicStream(r io.Reader, fw *frameWriter) error {
 			if err := json.Unmarshal([]byte(ev.Data), &p); err != nil {
 				return nil
 			}
-			if t := tools[p.Index]; t != nil {
-				if err := emitToolCall(fw, t); err != nil {
-					return err
-				}
-				delete(tools, p.Index)
+			if t := open[p.Index]; t != nil {
+				complete = append(complete, t)
+				delete(open, p.Index)
 			}
+		case "message_delta":
+			var p struct {
+				Delta struct {
+					StopReason string `json:"stop_reason"`
+				} `json:"delta"`
+			}
+			if json.Unmarshal([]byte(ev.Data), &p) == nil && p.Delta.StopReason != "" {
+				stopReason = p.Delta.StopReason
+			}
+		case "message_stop":
+			stopped = true
 		case "error":
 			var p struct {
 				Error struct {
@@ -160,17 +162,25 @@ func parseAnthropicStream(r io.Reader, fw *frameWriter) error {
 				} `json:"error"`
 			}
 			_ = json.Unmarshal([]byte(ev.Data), &p)
-			msg := p.Error.Message
-			if msg == "" {
-				msg = "upstream stream error"
+			if p.Error.Message == "" {
+				return errors.New("upstream stream error")
 			}
-			return fw.errorFrame(msg)
+			return fmt.Errorf("upstream stream error: %s", p.Error.Message)
 		}
 		return nil
 	})
-}
-
-// emitToolCall emits a tool_call frame for an accumulated tool block.
-func emitToolCall(fw *frameWriter, t *toolAccum) error {
-	return fw.toolCall(t.id, t.name, t.input.Bytes())
+	switch {
+	case err != nil:
+		return err
+	case stopReason == "max_tokens" && (len(complete) > 0 || len(open) > 0):
+		return errTruncated
+	case !stopped:
+		return errUnterminated
+	}
+	for _, t := range complete {
+		if err := fw.toolCall(t.id, t.name, t.input.Bytes()); err != nil {
+			return err
+		}
+	}
+	return nil
 }

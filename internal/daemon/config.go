@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -55,12 +56,15 @@ type Config struct {
 	// OpenAI-compatible endpoint reads "max_tokens". Empty defaults to
 	// "max_completion_tokens".
 	tokenParam string
+
+	// idleTimeout overrides defaultIdleTimeout when non-zero.
+	idleTimeout time.Duration
 }
 
 const (
 	gatewayBase       = "http://169.254.169.254/gateway/llm"
 	defaultListen     = "127.0.0.1:8788"
-	defaultMaxTokens  = 4096
+	defaultMaxTokens  = 16384
 	anthropicAPI      = "https://api.anthropic.com"
 	openaiAPI         = "https://api.openai.com"
 	anthropicVersion  = "2023-06-01"

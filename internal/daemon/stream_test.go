@@ -99,12 +99,51 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"too busy"}}
 
 `
 	fw, read := newCaptureWriter(t)
-	if err := parseAnthropicStream(strings.NewReader(stream), fw); err != nil {
-		t.Fatal(err)
+	err := parseAnthropicStream(strings.NewReader(stream), fw)
+	if err == nil || !strings.Contains(err.Error(), "too busy") {
+		t.Fatalf("parseAnthropicStream error = %v, want one containing %q", err, "too busy")
 	}
-	errs := framesByEvent(read(), "error")
-	if len(errs) != 1 || errs[0].Data["message"] != "too busy" {
-		t.Fatalf("error frame wrong: %+v", errs)
+	if frames := read(); len(frames) != 0 {
+		t.Errorf("parser wrote terminal frames itself: %+v", frames)
+	}
+}
+
+// A tool call cut off by max_tokens must not reach Atuin with broken input:
+// the client would answer "Missing command" and the model would retry forever.
+func TestParseAnthropicStream_MaxTokensMidToolCall(t *testing.T) {
+	stream := `event: content_block_start
+data: {"index":0,"content_block":{"type":"tool_use","id":"t","name":"write_file"}}
+
+event: content_block_delta
+data: {"index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a\",\"content\":\"lo"}}
+
+event: content_block_stop
+data: {"index":0}
+
+event: message_delta
+data: {"delta":{"stop_reason":"max_tokens"}}
+
+event: message_stop
+data: {}
+
+`
+	fw, read := newCaptureWriter(t)
+	if err := parseAnthropicStream(strings.NewReader(stream), fw); !errors.Is(err, errTruncated) {
+		t.Fatalf("parseAnthropicStream error = %v, want errTruncated", err)
+	}
+	if tc := framesByEvent(read(), "tool_call"); len(tc) != 0 {
+		t.Errorf("truncated call was sent: %+v", tc)
+	}
+}
+
+func TestParseAnthropicStream_Unterminated(t *testing.T) {
+	stream := `event: content_block_delta
+data: {"index":0,"delta":{"type":"text_delta","text":"Hel"}}
+
+`
+	fw, _ := newCaptureWriter(t)
+	if err := parseAnthropicStream(strings.NewReader(stream), fw); !errors.Is(err, errUnterminated) {
+		t.Fatalf("parseAnthropicStream error = %v, want errUnterminated", err)
 	}
 }
 
@@ -338,6 +377,67 @@ func TestParseOpenAIStream_ErrorReleasesHeldText(t *testing.T) {
 	}
 	if got := joinText(read()); got != `{"partial": tr` {
 		t.Errorf("held text lost on error: %q", got)
+	}
+}
+
+func TestParseOpenAIStream_Termination(t *testing.T) {
+	call := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"write_file","arguments":"{\"file_path\":\"a\",\"con"}}]}}]}` + "\n\n"
+	for _, tc := range []struct {
+		name   string
+		stream string
+		want   error
+	}{
+		{"lengthMidCall", call + `data: {"choices":[{"delta":{},"finish_reason":"length"}]}` + "\n\ndata: [DONE]\n\n", errTruncated},
+		{"noDone", call, errUnterminated},
+		{"finishWithoutDone", `data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}` + "\n\n", nil},
+		{"lengthPlainText", `data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"length"}]}` + "\n\n", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fw, read := newCaptureWriter(t)
+			if err := parseOpenAIStream(strings.NewReader(tc.stream), fw, nil); !errors.Is(err, tc.want) {
+				t.Fatalf("parseOpenAIStream error = %v, want %v", err, tc.want)
+			}
+			if tc.want != nil && len(framesByEvent(read(), "tool_call")) != 0 {
+				t.Error("tool_call sent despite error")
+			}
+		})
+	}
+}
+
+func TestParseOpenAIStream_ChunkError(t *testing.T) {
+	stream := `data: {"error":{"message":"model not found"}}` + "\n\n"
+	fw, read := newCaptureWriter(t)
+	err := parseOpenAIStream(strings.NewReader(stream), fw, nil)
+	if err == nil || !strings.Contains(err.Error(), "model not found") {
+		t.Fatalf("parseOpenAIStream error = %v, want upstream message", err)
+	}
+	if frames := read(); len(frames) != 0 {
+		t.Errorf("parser wrote frames: %+v", frames)
+	}
+}
+
+func TestParseOpenAIStream_MissingCallID(t *testing.T) {
+	stream := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file","arguments":"{\"file_path\":\"a\"}"}}]}}]}` + "\n\ndata: [DONE]\n\n"
+	tc := framesByEvent(openAIFrames(t, stream), "tool_call")
+	if len(tc) != 1 {
+		t.Fatalf("want 1 tool_call, got %+v", tc)
+	}
+	if id, _ := tc[0].Data["id"].(string); !strings.HasPrefix(id, "call_igor_") {
+		t.Errorf("id = %q, want a generated call_igor_ id", id)
+	}
+}
+
+// Servers that put every call at index 0 must not have their arguments
+// concatenated into one invalid call.
+func TestParseOpenAIStream_SharedIndex(t *testing.T) {
+	stream := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read_file","arguments":"{\"file_path\":\"a\"}"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\"file_path\":\"b\"}"}}]}}]}` + "\n\ndata: [DONE]\n\n"
+	tc := framesByEvent(openAIFrames(t, stream), "tool_call")
+	if len(tc) != 1 || tc[0].Data["id"] != "c0" {
+		t.Fatalf("want only c0, got %+v", tc)
+	}
+	if in, _ := tc[0].Data["input"].(map[string]any); in["file_path"] != "a" {
+		t.Errorf("input = %+v, want file_path a", tc[0].Data["input"])
 	}
 }
 

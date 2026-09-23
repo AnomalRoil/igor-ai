@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // atuinRequestBody is a realistic body matching what crates/atuin-ai/src/stream.rs
@@ -287,6 +288,30 @@ func TestHandleChat_UpstreamErrorBecomesErrorFrame(t *testing.T) {
 	}
 	if msg, _ := errs[0].Data["message"].(string); !strings.Contains(msg, "500") {
 		t.Errorf("error frame missing status: %q", msg)
+	}
+}
+
+func TestHandleChat_UpstreamIdleTimeout(t *testing.T) {
+	release := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(stalled.Close)
+	t.Cleanup(func() { close(release) })
+	cfg := &Config{Wire: wireAnthropic, BaseURL: stalled.URL, Model: "m", MaxTokens: 16, idleTimeout: 50 * time.Millisecond}
+
+	frames := postChat(t, NewServer(cfg), atuinRequestBody)
+	errs := framesByEvent(frames, "error")
+	if len(errs) != 1 || len(framesByEvent(frames, "done")) != 0 {
+		t.Fatalf("want a single error frame, got %+v", frames)
+	}
+	if msg, _ := errs[0].Data["message"].(string); !strings.Contains(msg, "idle timeout") {
+		t.Errorf("error = %q, want the idle timeout reason", msg)
 	}
 }
 
