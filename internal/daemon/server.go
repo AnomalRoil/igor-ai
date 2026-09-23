@@ -60,7 +60,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tools := toolsForCapabilities(req.Config.Capabilities, req.Config.Skills)
-	system := buildSystemPrompt(req.Context, tools, req.Config.Skills, req.Config.SkillsOverflow)
+	system := buildSystemPrompt(req.Context, tools, req.Config)
 
 	slog.Debug("incoming chat request",
 		"invocation", req.InvocationID,

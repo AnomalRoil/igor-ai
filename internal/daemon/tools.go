@@ -19,8 +19,8 @@ type tool struct {
 // Capability names come from crates/atuin-ai/src/context.rs and the tool names
 // come from crates/atuin-ai/src/tools/descriptor.rs (canonical_names).
 //
-// Capabilities with no tool here (e.g. "client_invocations") are advertised by
-// the client but don't correspond to a model-callable tool, so we skip them.
+// "client_invocations" unlocks suggest_command, which the client handles
+// itself: it shows the command for the user to run and ends the turn.
 func toolsForCapabilities(caps []string, skills []skillSummary) []tool {
 	var out []tool
 	seen := map[string]bool{}
@@ -33,6 +33,8 @@ func toolsForCapabilities(caps []string, skills []skillSummary) []tool {
 	}
 	for _, c := range caps {
 		switch c {
+		case "client_invocations":
+			add(suggestCommandTool)
 		case "client_v1_read_file":
 			add(readFileTool)
 		case "client_v1_edit_file":
@@ -119,6 +121,26 @@ var shellTool = tool{
 	},
 }
 
+var suggestCommandTool = tool{
+	Name:        "suggest_command",
+	Description: "Suggest one shell command for the user to run. The user sees it and can run or edit it; this ends your turn and returns no result. Prefer it over execute_shell_command when the user asks how to do something.",
+	Schema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"command":          strSchema("The complete command to suggest."),
+			"danger":           levelSchema("How risky running the command is."),
+			"danger_notes":     strSchema("Why the command is risky, if it is."),
+			"confidence":       levelSchema("How confident you are that the command does what the user asked."),
+			"confidence_notes": strSchema("What you are unsure about, if anything."),
+		},
+		"required": []string{"command", "danger"},
+	},
+}
+
+func levelSchema(desc string) map[string]any {
+	return map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}, "description": desc}
+}
+
 var atuinHistoryTool = tool{
 	Name:        "atuin_history",
 	Description: "Search the user's Atuin shell-history database for past commands. Useful to recall how the user previously did something.",
@@ -128,11 +150,18 @@ var atuinHistoryTool = tool{
 			"query": strSchema("Search query to match against past commands."),
 			"filter_modes": map[string]any{
 				"type":        "array",
-				"items":       map[string]any{"type": "string"},
-				"description": "Optional filter modes (e.g. global, host, session, directory, workspace).",
+				"items":       map[string]any{"type": "string", "enum": []string{"global", "host", "session", "directory", "workspace"}},
+				"description": "Optional filter modes; omit to search globally.",
 			},
-			"limit": map[string]any{"type": "integer", "description": "Maximum number of results."},
+			"limit":       map[string]any{"type": "integer", "description": "Maximum number of results (1-50, default 10)."},
+			"only_failed": map[string]any{"type": "boolean", "description": "Only return commands that exited non-zero."},
+			"authors": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": `Optional author filter: "$all-user" (humans), "$all-agent" (AI agents), or literal author names.`,
+			},
 		},
+		"required": []string{"query"},
 	},
 }
 
@@ -144,9 +173,14 @@ var atuinOutputTool = tool{
 		"properties": map[string]any{
 			"history_id": strSchema("The history id of the command whose output to fetch."),
 			"ranges": map[string]any{
-				"type":        "array",
-				"items":       map[string]any{"type": "string"},
-				"description": "Optional line ranges to fetch (e.g. \"1-20\").",
+				"type": "array",
+				"items": map[string]any{
+					"type":     "array",
+					"items":    map[string]any{"type": "integer"},
+					"minItems": 2,
+					"maxItems": 2,
+				},
+				"description": "Optional [start, end] line ranges, both ends inclusive; negative indices count from the end (-1 is the last line), e.g. [[0, 19], [-10, -1]].",
 			},
 		},
 		"required": []string{"history_id"},

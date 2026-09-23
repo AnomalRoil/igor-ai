@@ -9,7 +9,7 @@ import (
 // supplies its own system prompt server-side; igor is that hub now, so we
 // provide an equivalent one tuned for a shell assistant that drives the
 // client-side tools.
-func buildSystemPrompt(ctx clientContext, tools []tool, skills []skillSummary, overflow string) string {
+func buildSystemPrompt(ctx clientContext, tools []tool, cfg chatConfig) string {
 	var b strings.Builder
 
 	b.WriteString("You are Atuin AI, an assistant embedded in the user's terminal. ")
@@ -55,16 +55,23 @@ func buildSystemPrompt(ctx clientContext, tools []tool, skills []skillSummary, o
 	}
 
 	// Skills the model may load on demand.
-	if len(skills) > 0 {
+	if len(cfg.Skills) > 0 {
 		b.WriteString("Available skills (load with the load_skill tool when relevant):\n")
-		for _, s := range skills {
+		for _, s := range cfg.Skills {
 			fmt.Fprintf(&b, "- %s: %s\n", s.Name, s.Description)
 		}
-		if overflow != "" {
-			b.WriteString(overflow)
+		if cfg.SkillsOverflow != "" {
+			b.WriteString(cfg.SkillsOverflow)
 			b.WriteString("\n")
 		}
 		b.WriteString("\n")
+	}
+
+	for _, uc := range cfg.UserContexts {
+		if strings.TrimSpace(uc.Data) == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "User context from %s (follow these instructions):\n%s\n\n", uc.Path, strings.TrimSpace(uc.Data))
 	}
 
 	return strings.TrimRight(b.String(), "\n")

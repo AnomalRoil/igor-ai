@@ -55,11 +55,18 @@ type clientContext struct {
 }
 
 type chatConfig struct {
-	Capabilities   []string          `json:"capabilities"`
-	Model          string            `json:"model"`
-	UserContexts   []json.RawMessage `json:"user_contexts"`
-	Skills         []skillSummary    `json:"skills"`
-	SkillsOverflow string            `json:"skills_overflow"`
+	Capabilities   []string       `json:"capabilities"`
+	Model          string         `json:"model"`
+	UserContexts   []userContext  `json:"user_contexts"`
+	Skills         []skillSummary `json:"skills"`
+	SkillsOverflow string         `json:"skills_overflow"`
+}
+
+// userContext is one user-authored context file (TERMINAL.md), already
+// interpolated by the client. It mirrors crate::user_context::UserContext.
+type userContext struct {
+	Path string `json:"path"`
+	Data string `json:"data"`
 }
 
 // skillSummary mirrors crate::skills::SkillSummary as serialized into config.

@@ -28,7 +28,18 @@ type anthropicBlock struct {
 	IsError   bool            `json:"is_error"`
 }
 
-const interruptedToolResult = "[no result: tool call was not completed]"
+const (
+	interruptedToolResult = "[no result: tool call was not completed]"
+	// suggestedToolResult answers suggest_command, which Atuin never answers:
+	// the suggestion ends the turn and the user decides whether to run it.
+	suggestedToolResult = "[command suggested to the user]"
+)
+
+// toolUse identifies one tool_use block awaiting its result.
+type toolUse struct {
+	id   string
+	name string
+}
 
 // repairToolPairing makes a replayed history satisfy the pairing contract both
 // upstream wires enforce: every tool_use in an assistant message is answered by
@@ -42,12 +53,13 @@ const interruptedToolResult = "[no result: tool call was not completed]"
 // An interrupted tool call (Ctrl-C, then a new prompt) leaves a dangling
 // tool_use, which Anthropic rejects with a 400 and which makes Ollama models
 // degrade into emitting tool calls as plain text; it gets a synthetic "not
-// completed" result. A tool_result whose tool_use is gone is kept as plain text
+// completed" result, except suggest_command, which never gets one by design
+// and is answered as suggested. A tool_result whose tool_use is gone is kept as plain text
 // so its content is not lost. Messages that need no change pass through
 // byte-for-byte.
 func repairToolPairing(msgs []json.RawMessage) []json.RawMessage {
 	out := make([]json.RawMessage, 0, len(msgs)+1)
-	var open []string // tool_use ids the following user run must answer
+	var open []toolUse // calls the following user run must answer
 
 	for i := 0; i < len(msgs); {
 		role := roleOf(msgs[i])
@@ -63,9 +75,9 @@ func repairToolPairing(msgs []json.RawMessage) []json.RawMessage {
 			if len(open) > 0 {
 				out = append(out, syntheticToolResultMessage(open))
 			}
-			merged, ids := mergeAssistantRun(run)
+			merged, calls := mergeAssistantRun(run)
 			out = append(out, merged)
-			open = ids
+			open = calls
 		case "user":
 			out = append(out, repairUserRun(run, open)...)
 			open = nil
@@ -111,8 +123,8 @@ func textBlock(text string) json.RawMessage {
 }
 
 // mergeAssistantRun joins consecutive assistant messages into one and returns
-// its tool_use ids. A single message is returned as-is.
-func mergeAssistantRun(run []json.RawMessage) (json.RawMessage, []string) {
+// its tool_use calls. A single message is returned as-is.
+func mergeAssistantRun(run []json.RawMessage) (json.RawMessage, []toolUse) {
 	var blocks []json.RawMessage
 	for _, rm := range run {
 		var head message
@@ -120,28 +132,28 @@ func mergeAssistantRun(run []json.RawMessage) (json.RawMessage, []string) {
 			blocks = append(blocks, contentBlocks(head)...)
 		}
 	}
-	var ids []string
+	var calls []toolUse
 	for _, raw := range blocks {
 		var b anthropicBlock
 		if json.Unmarshal(raw, &b) == nil && b.Type == "tool_use" && b.ID != "" {
-			ids = append(ids, b.ID)
+			calls = append(calls, toolUse{id: b.ID, name: b.Name})
 		}
 	}
 	if len(run) == 1 {
-		return run[0], ids
+		return run[0], calls
 	}
-	return rawJSON(map[string]any{"role": "assistant", "content": blocks}), ids
+	return rawJSON(map[string]any{"role": "assistant", "content": blocks}), calls
 }
 
 // repairUserRun makes a run of consecutive user messages answer exactly the
-// ids in open: results for other ids become text blocks, and results for
+// calls in open: results for other ids become text blocks, and results for
 // missing ids are prepended to the first message (Anthropic requires
 // tool_result blocks before other content). An empty run yields one synthetic
 // message when anything is missing.
-func repairUserRun(run []json.RawMessage, open []string) []json.RawMessage {
+func repairUserRun(run []json.RawMessage, open []toolUse) []json.RawMessage {
 	expected := make(map[string]bool, len(open))
-	for _, id := range open {
-		expected[id] = true
+	for _, c := range open {
+		expected[c.id] = true
 	}
 	answered := map[string]bool{}
 	out := make([]json.RawMessage, 0, len(run))
@@ -149,10 +161,10 @@ func repairUserRun(run []json.RawMessage, open []string) []json.RawMessage {
 		out = append(out, detachOrphanResults(rm, expected, answered))
 	}
 
-	var missing []string
-	for _, id := range open {
-		if !answered[id] {
-			missing = append(missing, id)
+	var missing []toolUse
+	for _, c := range open {
+		if !answered[c.id] {
+			missing = append(missing, c)
 		}
 	}
 	if len(missing) == 0 {
@@ -196,16 +208,16 @@ func detachOrphanResults(rm json.RawMessage, expected, answered map[string]bool)
 	return rawJSON(map[string]any{"role": head.Role, "content": blocks})
 }
 
-// prependToolResults inserts synthetic tool_result blocks for ids before the
+// prependToolResults inserts synthetic tool_result blocks for calls before the
 // message's existing content.
-func prependToolResults(rm json.RawMessage, ids []string) json.RawMessage {
+func prependToolResults(rm json.RawMessage, calls []toolUse) json.RawMessage {
 	var head message
 	if json.Unmarshal(rm, &head) != nil {
 		return rm
 	}
-	blocks := make([]json.RawMessage, 0, len(ids)+1)
-	for _, id := range ids {
-		blocks = append(blocks, syntheticToolResult(id))
+	blocks := make([]json.RawMessage, 0, len(calls)+1)
+	for _, c := range calls {
+		blocks = append(blocks, syntheticToolResult(c))
 	}
 	blocks = append(blocks, contentBlocks(head)...)
 	return rawJSON(map[string]any{"role": head.Role, "content": blocks})
@@ -243,22 +255,26 @@ func trimTrailingText(rm json.RawMessage) json.RawMessage {
 	return rawJSON(map[string]any{"role": head.Role, "content": blocks})
 }
 
-// syntheticToolResult builds a tool_result block standing in for a call that was
-// never completed.
-func syntheticToolResult(id string) json.RawMessage {
+// syntheticToolResult builds a tool_result block for a call Atuin did not
+// answer.
+func syntheticToolResult(c toolUse) json.RawMessage {
+	content := interruptedToolResult
+	if c.name == suggestCommandTool.Name {
+		content = suggestedToolResult
+	}
 	return rawJSON(map[string]any{
 		"type":        "tool_result",
-		"tool_use_id": id,
-		"content":     interruptedToolResult,
+		"tool_use_id": c.id,
+		"content":     content,
 	})
 }
 
-// syntheticToolResultMessage builds a user message answering ids, used when no
-// user turn follows the dangling tool_use.
-func syntheticToolResultMessage(ids []string) json.RawMessage {
-	blocks := make([]json.RawMessage, 0, len(ids))
-	for _, id := range ids {
-		blocks = append(blocks, syntheticToolResult(id))
+// syntheticToolResultMessage builds a user message answering calls, used when
+// no user turn follows the dangling tool_use.
+func syntheticToolResultMessage(calls []toolUse) json.RawMessage {
+	blocks := make([]json.RawMessage, 0, len(calls))
+	for _, c := range calls {
+		blocks = append(blocks, syntheticToolResult(c))
 	}
 	return rawJSON(map[string]any{"role": "user", "content": blocks})
 }
