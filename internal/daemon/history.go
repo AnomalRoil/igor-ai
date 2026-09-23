@@ -78,8 +78,12 @@ func repairToolPairing(msgs []json.RawMessage) []json.RawMessage {
 	}
 	if n := len(out); n > 0 && roleOf(out[n-1]) == "assistant" {
 		// A trailing assistant message is a prefill; Anthropic rejects one that
-		// ends in whitespace.
-		out[n-1] = trimTrailingText(out[n-1])
+		// ends in whitespace or holds an empty text block.
+		if trimmed := trimTrailingText(out[n-1]); trimmed != nil {
+			out[n-1] = trimmed
+		} else {
+			out = out[:n-1]
+		}
 	}
 	return out
 }
@@ -221,7 +225,11 @@ func trimTrailingText(rm json.RawMessage) json.RawMessage {
 	}
 	var s string
 	if json.Unmarshal(head.Content, &s) == nil {
-		if t := strings.TrimRight(s, " \t\r\n"); t != s {
+		t := strings.TrimRight(s, " \t\r\n")
+		switch {
+		case t == "":
+			return nil
+		case t != s:
 			return rawJSON(map[string]any{"role": head.Role, "content": t})
 		}
 		return rm
@@ -236,10 +244,16 @@ func trimTrailingText(rm json.RawMessage) json.RawMessage {
 		return rm
 	}
 	t := strings.TrimRight(b.Text, " \t\r\n")
-	if t == b.Text {
+	switch {
+	case t == b.Text:
 		return rm
+	case t != "":
+		blocks[last] = textBlock(t)
+	case last == 0:
+		return nil
+	default:
+		blocks = blocks[:last]
 	}
-	blocks[last] = textBlock(t)
 	return rawJSON(map[string]any{"role": head.Role, "content": blocks})
 }
 

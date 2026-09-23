@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -104,8 +105,8 @@ type igorSection struct {
 //  2. Atuin's config.toml ([ai].endpoint and the [ai.igor] table)
 //  3. environment variables (IGOR_*)
 //
-// Recognised backends: gateway (default), gateway-openai, anthropic, openai,
-// ollama.
+// Recognised backends: ollama (default), gateway, gateway-openai, anthropic,
+// openai.
 func LoadConfig() (*Config, error) {
 	file, err := loadAtuinConfig()
 	if err != nil {
@@ -133,7 +134,7 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 	}
 
 	switch backend {
-	case "gateway", "":
+	case "gateway":
 		c.Wire = wireAnthropic
 		c.BaseURL = gatewayBase + "/anthropic"
 		c.Model = defaultGwModel
@@ -281,17 +282,25 @@ func ollamaBase(e env) string {
 }
 
 // hostPortFromEndpoint extracts a bind address (host:port) from a URL like
-// "http://127.0.0.1:8788". Returns "" if it can't be parsed into a host.
+// "http://127.0.0.1:8788", using the scheme's default port when the URL has
+// none, as the client does. Returns "" if it can't be parsed into a host.
 func hostPortFromEndpoint(endpoint string) string {
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
 		return ""
 	}
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Hostname() == "" {
 		return ""
 	}
-	return u.Host
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }
 
 func firstNonEmpty(vals ...string) string {

@@ -302,8 +302,17 @@ func TestRepairToolPairing_TrailingAssistantTrimmed(t *testing.T) {
 		{`{"role":"assistant","content":"done\n\n"}`, `{"content":"done","role":"assistant"}`},
 		{`{"role":"assistant","content":[{"type":"text","text":"done "}]}`, `{"content":[{"text":"done","type":"text"}],"role":"assistant"}`},
 		{`{"role":"assistant","content":"done"}`, `{"role":"assistant","content":"done"}`},
+		{`{"role":"assistant","content":[{"type":"text","text":"a"},{"type":"text","text":" \n"}]}`, `{"content":[{"type":"text","text":"a"}],"role":"assistant"}`},
+		{`{"role":"assistant","content":" \n"}`, ""},
+		{`{"role":"assistant","content":[{"type":"text","text":" "}]}`, ""},
 	} {
 		out := repairToolPairing([]json.RawMessage{raw(`{"role":"user","content":"hi"}`), raw(tc.in)})
+		if tc.want == "" {
+			if len(out) != 1 {
+				t.Errorf("whitespace-only trailing assistant %s kept: %s", tc.in, out[len(out)-1])
+			}
+			continue
+		}
 		if got := string(out[1]); got != tc.want {
 			t.Errorf("trailing assistant %s -> %s, want %s", tc.in, got, tc.want)
 		}
