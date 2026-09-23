@@ -200,7 +200,9 @@ func TestHostPortFromEndpoint(t *testing.T) {
 	cases := map[string]string{
 		"http://127.0.0.1:8788":  "127.0.0.1:8788",
 		"https://localhost:9000": "localhost:9000",
-		"http://example.com":     "example.com",
+		"http://example.com":     "example.com:80",
+		"https://example.com/":   "example.com:443",
+		"http://[::1]:8788":      "[::1]:8788",
 		"":                       "",
 		"not a url":              "",
 	}
