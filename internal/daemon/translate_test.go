@@ -297,6 +297,28 @@ func TestRepairToolPairing_AtuinSplitResults(t *testing.T) {
 
 // A trailing assistant message (Atuin re-posting after tool results landed
 // before the trailing text) is a prefill and must not end in whitespace.
+// Atuin never answers suggest_command; the repair must not tell the model its
+// suggestion failed.
+func TestRepairToolPairing_SuggestCommand(t *testing.T) {
+	out := repairToolPairing([]json.RawMessage{
+		raw(`{"role":"user","content":"list files"}`),
+		raw(`{"role":"assistant","content":[{"type":"tool_use","id":"s1","name":"suggest_command","input":{"command":"ls","danger":"low"}}]}`),
+		raw(`{"role":"user","content":"thanks, now sort by size"}`),
+	})
+	var head message
+	if err := json.Unmarshal(out[2], &head); err != nil {
+		t.Fatal(err)
+	}
+	blocks := contentBlocks(head)
+	if len(blocks) != 2 {
+		t.Fatalf("want [tool_result text], got %s", out[2])
+	}
+	var b anthropicBlock
+	if err := json.Unmarshal(blocks[0], &b); err != nil || b.ToolUseID != "s1" || toolResultContent(b) != suggestedToolResult {
+		t.Errorf("suggest_command result = %s, want %q", blocks[0], suggestedToolResult)
+	}
+}
+
 func TestRepairToolPairing_TrailingAssistantTrimmed(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{`{"role":"assistant","content":"done\n\n"}`, `{"content":"done","role":"assistant"}`},

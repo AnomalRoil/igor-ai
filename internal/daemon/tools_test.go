@@ -1,6 +1,10 @@
 package daemon
 
-import "testing"
+import (
+	"slices"
+	"strings"
+	"testing"
+)
 
 func toolNames(ts []tool) map[string]tool {
 	m := map[string]tool{}
@@ -24,7 +28,7 @@ func TestToolsForCapabilities_DefaultSet(t *testing.T) {
 	got := toolNames(toolsForCapabilities(caps, nil))
 
 	want := []string{
-		"read_file", "edit_file", "write_file",
+		"suggest_command", "read_file", "edit_file", "write_file",
 		"execute_shell_command", "atuin_history",
 	}
 	for _, name := range want {
@@ -36,7 +40,6 @@ func TestToolsForCapabilities_DefaultSet(t *testing.T) {
 	if _, ok := got["load_skill"]; ok {
 		t.Errorf("load_skill exposed without skills")
 	}
-	// client_invocations is not a callable tool.
 	if len(got) != len(want) {
 		t.Errorf("unexpected tool count %d: %v", len(got), got)
 	}
@@ -66,12 +69,13 @@ func TestToolSchemasMatchAtuinFields(t *testing.T) {
 		"edit_file":             {props: []string{"file_path", "old_string", "new_string", "replace_all"}, required: []string{"file_path", "old_string", "new_string"}},
 		"write_file":            {props: []string{"file_path", "content", "overwrite"}, required: []string{"file_path", "content"}},
 		"execute_shell_command": {props: []string{"command", "dir", "shell", "timeout", "description"}, required: []string{"command"}},
-		"atuin_history":         {props: []string{"query", "filter_modes", "limit"}, required: nil},
+		"atuin_history":         {props: []string{"query", "filter_modes", "limit", "only_failed", "authors"}, required: []string{"query"}},
+		"suggest_command":       {props: []string{"command", "danger", "danger_notes", "confidence", "confidence_notes"}, required: []string{"command", "danger"}},
 		"atuin_output":          {props: []string{"history_id", "ranges"}, required: []string{"history_id"}},
 		"load_skill":            {props: []string{"name"}, required: []string{"name"}},
 	}
 
-	all := []tool{readFileTool, editFileTool, writeFileTool, shellTool, atuinHistoryTool, atuinOutputTool, loadSkillTool}
+	all := []tool{suggestCommandTool, readFileTool, editFileTool, writeFileTool, shellTool, atuinHistoryTool, atuinOutputTool, loadSkillTool}
 	byName := toolNames(all)
 
 	for name, want := range cases {
@@ -89,11 +93,27 @@ func TestToolSchemasMatchAtuinFields(t *testing.T) {
 		if len(props) != len(want.props) {
 			t.Errorf("tool %q has %d properties, want %d", name, len(props), len(want.props))
 		}
-		if want.required != nil {
-			req, _ := tl.Schema["required"].([]string)
-			if len(req) != len(want.required) {
-				t.Errorf("tool %q required = %v, want %v", name, req, want.required)
-			}
+		if req, _ := tl.Schema["required"].([]string); !slices.Equal(req, want.required) {
+			t.Errorf("tool %q required = %v, want %v", name, req, want.required)
 		}
+	}
+
+	ranges := atuinOutputTool.Schema["properties"].(map[string]any)["ranges"].(map[string]any)
+	if item := ranges["items"].(map[string]any); item["type"] != "array" {
+		t.Errorf("atuin_output ranges items = %v, want [start, end] integer pairs", item)
+	}
+}
+
+func TestBuildSystemPrompt_UserContexts(t *testing.T) {
+	cfg := chatConfig{UserContexts: []userContext{
+		{Path: "/home/u/.config/atuin/TERMINAL.md", Data: "Always use doas instead of sudo.\n"},
+		{Path: "/p/TERMINAL.md", Data: "  \n"},
+	}}
+	got := buildSystemPrompt(clientContext{}, nil, cfg)
+	if !strings.Contains(got, "/home/u/.config/atuin/TERMINAL.md") || !strings.Contains(got, "Always use doas instead of sudo.") {
+		t.Errorf("user context missing from system prompt:\n%s", got)
+	}
+	if strings.Contains(got, "/p/TERMINAL.md") {
+		t.Errorf("empty user context included:\n%s", got)
 	}
 }
