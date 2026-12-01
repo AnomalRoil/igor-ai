@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"encoding/json"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -338,5 +340,171 @@ func TestRepairToolPairing_TrailingAssistantTrimmed(t *testing.T) {
 		if got := string(out[1]); got != tc.want {
 			t.Errorf("trailing assistant %s -> %s, want %s", tc.in, got, tc.want)
 		}
+	}
+}
+
+const (
+	userHi    = `{"role":"user","content":"hi"}`
+	userNext  = `{"role":"user","content":"next"}`
+	callA     = `{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"x","input":{}}]}`
+	callAB    = `{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"x","input":{}},{"type":"tool_use","id":"b","name":"y","input":{}}]}`
+	resultA   = `{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"A"}]}`
+	resultB   = `{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"B"}]}`
+	blockA    = `{"type":"tool_result","tool_use_id":"a","content":"A"}`
+	blockB    = `{"type":"tool_result","tool_use_id":"b","content":"B"}`
+	answerYes = `{"role":"assistant","content":"yes"}`
+)
+
+func TestRepairToolPairing_Rewrites(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		in, want []string
+	}{
+		{
+			name: "newlineAssistantDropped",
+			in:   []string{userHi, `{"role":"assistant","content":"\n"}`, userNext},
+			want: []string{userHi, userNext},
+		},
+		{
+			name: "emptyTextBlockDropped",
+			in:   []string{userHi, `{"role":"assistant","content":[{"type":"text","text":""},{"type":"tool_use","id":"a","name":"x","input":{}}]}`, resultA},
+			want: []string{userHi, `{"content":[{"type":"tool_use","id":"a","name":"x","input":{}}],"role":"assistant"}`, resultA},
+		},
+		{
+			name: "blankAssistantBetweenCallAndResult",
+			in:   []string{userHi, callA, `{"role":"assistant","content":[{"type":"text","text":" \n"}]}`, resultA},
+			want: []string{userHi, callA, resultA},
+		},
+		{
+			name: "nullAndEmptyAssistantDropped",
+			in:   []string{userHi, `{"role":"assistant","content":null}`, `{"role":"assistant"}`, `{"role":"assistant","content":[]}`, userNext},
+			want: []string{userHi, userNext},
+		},
+		{
+			name: "blankUserTextBesideResult",
+			in:   []string{callA, `{"role":"user","content":[{"type":"text","text":"\n"},` + blockA + `]}`},
+			want: []string{callA, `{"content":[` + blockA + `],"role":"user"}`},
+		},
+		{
+			name: "emptyToolResultKept",
+			in:   []string{callA, `{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":""}]}`, answerYes},
+			want: []string{callA, `{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":""}]}`, answerYes},
+		},
+		{
+			name: "blankFinalUserKept",
+			in:   []string{userHi, answerYes, `{"role":"user","content":" "}`},
+			want: []string{userHi, answerYes, `{"role":"user","content":" "}`},
+		},
+		{
+			name: "unknownContentShapeKept",
+			in:   []string{userHi, `{"role":"assistant","content":{"x":1}}`, userNext},
+			want: []string{userHi, `{"role":"assistant","content":{"x":1}}`, userNext},
+		},
+		{
+			name: "textBeforeResultMoved",
+			in:   []string{callA, `{"role":"user","content":"note"}`, resultA},
+			want: []string{callA, `{"content":[` + blockA + `,{"text":"note","type":"text"}],"role":"user"}`},
+		},
+		{
+			name: "rebuiltInCallOrder",
+			in:   []string{callAB, `{"role":"user","content":[{"type":"tool_result","tool_use_id":"gone","content":"G"}]}`, resultB, resultA},
+			want: []string{callAB, `{"content":[` + blockA + `,` + blockB + `,{"text":"[tool result]\nG","type":"text"}],"role":"user"}`},
+		},
+		{
+			name: "duplicateResultDetached",
+			in:   []string{callA, resultA, resultA},
+			want: []string{callA, `{"content":[` + blockA + `,{"text":"[tool result]\nA","type":"text"}],"role":"user"}`},
+		},
+		{
+			name: "outOfOrderResultsUntouched",
+			in:   []string{callAB, resultB, resultA},
+			want: []string{callAB, resultB, resultA},
+		},
+		{
+			name: "missingResultAfterLaterContent",
+			in:   []string{callAB, `{"role":"user","content":"note"}`, resultB},
+			want: []string{callAB, `{"content":[{"content":"[no result: tool call was not completed]","tool_use_id":"a","type":"tool_result"},` + blockB + `,{"text":"note","type":"text"}],"role":"user"}`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := make([]json.RawMessage, len(tc.in))
+			for i, s := range tc.in {
+				in[i] = raw(s)
+			}
+			out := repairToolPairing(in)
+			got := make([]string, len(out))
+			for i, m := range out {
+				got[i] = string(m)
+			}
+			if strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+				t.Errorf("repairToolPairing(%s)\n= %s\nwant %s", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// After repair, OpenAI tool messages directly follow the assistant tool_calls
+// message even when Atuin placed a prompt before the result.
+func TestAnthropicToOpenAIMessages_RepairedResultOrder(t *testing.T) {
+	out, err := anthropicToOpenAIMessages("", repairToolPairing([]json.RawMessage{
+		raw(callA), raw(`{"role":"user","content":"note"}`), raw(resultA),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roles []string
+	for _, m := range out {
+		roles = append(roles, m.Role)
+	}
+	if got, want := strings.Join(roles, ","), "assistant,tool,user"; got != want {
+		t.Errorf("roles = %s, want %s (%+v)", got, want, out)
+	}
+}
+
+func TestAnthropicToOpenAIMessages_EmptyContent(t *testing.T) {
+	for _, tc := range []struct {
+		name, in string
+		want     []openAIMessage
+	}{
+		{"assistantNull", `{"role":"assistant","content":null}`, nil},
+		{"assistantMissing", `{"role":"assistant"}`, nil},
+		{"assistantEmptyString", `{"role":"assistant","content":""}`, nil},
+		{"assistantBlankString", `{"role":"assistant","content":"\n"}`, nil},
+		{"assistantEmptyArray", `{"role":"assistant","content":[]}`, nil},
+		{"assistantBlankText", `{"role":"assistant","content":[{"type":"text","text":" "}]}`, nil},
+		{"systemNull", `{"role":"system","content":null}`, []openAIMessage{{Role: "system", Content: ""}}},
+		{"userNull", `{"role":"user","content":null}`, []openAIMessage{{Role: "user", Content: ""}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := anthropicToOpenAIMessages("", []json.RawMessage{raw(tc.in)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tc.want) && len(got)+len(tc.want) > 0 {
+				t.Errorf("anthropicToOpenAIMessages(%s) = %+v, want %+v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAnthropicToOpenAIMessages_ToolError(t *testing.T) {
+	for _, tc := range []struct {
+		name, block, want string
+	}{
+		{"error", `{"type":"tool_result","tool_use_id":"a","content":"boom","is_error":true}`, "[error] boom"},
+		{"emptyError", `{"type":"tool_result","tool_use_id":"a","content":"","is_error":true}`, "[error]"},
+		{"missingError", `{"type":"tool_result","tool_use_id":"a","is_error":true}`, "[error]"},
+		{"success", `{"type":"tool_result","tool_use_id":"a","content":"ok"}`, "ok"},
+		{"nullContent", `{"type":"tool_result","tool_use_id":"a","content":null}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := anthropicToOpenAIMessages("", []json.RawMessage{raw(`{"role":"user","content":[` + tc.block + `]}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(out) != 1 || out[0].Role != "tool" || out[0].Content != tc.want {
+				t.Errorf("anthropicToOpenAIMessages(%s) = %+v, want tool content %q", tc.block, out, tc.want)
+			}
+		})
 	}
 }
