@@ -1,70 +1,257 @@
 # igor
 
-A thin daemon that lets [Atuin AI](https://github.com/atuinsh/atuin) talk to a
-local [Ollama](https://ollama.com) instance (the default), the
-[exe.dev LLM gateway](https://exe.dev/docs/shelley/llm-gateway), or directly to the
-Anthropic or OpenAI APIs — without an Atuin Hub account.
+igor is a self-hosted server for the [Atuin AI](https://github.com/atuinsh/atuin-ai) terminal agent. It speaks the Atuin AI protocol on `POST /api/cli/chat` and translates each turn to a local [Ollama](https://ollama.com) instance (the default), the [exe.dev LLM gateway](https://exe.dev/docs/shelley/llm-gateway), or the Anthropic or OpenAI APIs.
 
-## Why
+Compared with the official `atuin-ai` server, igor:
 
-Atuin AI's CLI speaks a custom "hub" protocol (an SSE stream on
-`POST /api/cli/chat`); it does not speak the Anthropic or OpenAI API. igor
-terminates that protocol, translates one assistant turn to whichever upstream
-you configure, and streams the result back in Atuin's frame format.
+- Ships as a single Go binary with no runtime dependencies.
+- Talks to the Anthropic Messages API natively, and to the exe.dev gateway in both its Anthropic and OpenAI dialects.
+- Recovers tool calls that Ollama models write as plain-text JSON instead of structured calls.
+- Repairs conversation history before sending it upstream: orphaned tool results and empty assistant text no longer make the provider reject the turn.
 
-Atuin runs the tool/agent loop **client-side**: after a turn that contains tool
-calls, the CLI executes those tools locally and re-issues the request with the
-results appended. So igor is stateless per request — it never executes tools,
-it just translates a single LLM turn.
+The Atuin AI client runs the tool loop itself. After a turn with tool calls, it runs the tools locally and sends the results in the next request. igor is stateless per request: it never runs tools, it translates one model turn.
 
 ```
-Atuin AI CLI ──/api/cli/chat (hub SSE)──▶ igor ──┬─▶ Ollama (default, local models, no key)
-                                                     ├─▶ exe.dev gateway (no key)
-                                                     ├─▶ Anthropic Messages API
-                                                     └─▶ OpenAI Chat Completions API
+atuin-ai ──/api/cli/chat (SSE)──▶ igor ──┬─▶ Ollama (default, local models, no key)
+                                          ├─▶ exe.dev gateway (no key)
+                                          ├─▶ Anthropic Messages API
+                                          └─▶ OpenAI Chat Completions API
 ```
 
-## Install / run
+## Install igor
 
-```sh
-go build -o igor ./cmd/igor
-./igor
-```
-or using `go install`:
+Install with Go:
+
 ```sh
 go install github.com/AnomalRoil/igor-ai/cmd/igor@latest
 ```
 
-By default it listens on `127.0.0.1:8788` and talks to a local Ollama instance
-(`http://localhost:11434`) using the model
-`hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0` — no API key, nothing leaves
-your machine. Make sure Ollama is running and the model is pulled:
+Or download a prebuilt binary for Linux or macOS (amd64, arm64) from the [releases page](https://github.com/AnomalRoil/igor-ai/releases). Each release carries a `checksums.txt` with SHA-256 sums.
+
+Check the installed version:
+
+```sh
+igor -version
+```
+
+`igor -help` lists the flags and environment variables.
+
+## Run igor
+
+By default igor listens on `127.0.0.1:8788` and uses a local Ollama instance at `http://localhost:11434` with the model `hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0`. No API key is needed and nothing leaves your machine. Start Ollama, pull the model, then start igor:
 
 ```sh
 ollama pull hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0
+igor
 ```
 
-To use the exe.dev gateway instead (Anthropic dialect, no API key required inside
-an exe.dev VM, where the gateway authenticates the VM), set `IGOR_BACKEND=gateway`.
+igor logs one line at startup with the listen address, upstream wire, model, the config file it read, and whether incoming authentication is on. It stops cleanly on SIGINT or SIGTERM.
+
+To use the exe.dev gateway instead, set `IGOR_BACKEND=gateway`. Inside an exe.dev VM the gateway authenticates the VM, so no API key is needed.
+
+## Set up the Atuin AI client
+
+The Atuin AI client moved out of Atuin in v18.25.0 into its own `atuin-ai` binary. To set it up:
+
+1. Install the client:
+
+   ```sh
+   cargo install --locked --git https://github.com/atuinsh/atuin-ai atuin-ai
+   ```
+
+2. Add the shell hook after your existing `atuin init` line:
+
+   ```sh
+   # ~/.zshrc
+   eval "$(atuin-ai init zsh)"
+
+   # ~/.bashrc
+   eval "$(atuin-ai init bash)"
+
+   # ~/.config/fish/config.fish
+   atuin-ai init fish | source
+   ```
+
+3. Point the client at igor in `~/.atuin/ai.toml`:
+
+   ```toml
+   endpoint = "http://127.0.0.1:8788"
+   # api_token = "..."   # only needed when igor sets incoming_token
+   ```
+
+No Atuin Hub account is involved. igor derives its own listen address from `endpoint`, so set the address once, in that file.
+
+## Configure igor
+
+igor merges its settings in increasing order of precedence:
+
+1. Backend preset defaults.
+2. The `[igor]` table in `ai.toml`.
+3. Environment variables.
+
+### The `[igor]` table
+
+igor keeps its settings in the same `ai.toml` as the client; the client ignores the `[igor]` table. TOML assigns every key after a `[table]` header to that table, so keep the client's top-level keys (`endpoint`, `api_token`, `model`) above the `[igor]` header:
+
+```toml
+endpoint = "http://127.0.0.1:8788"
+# api_token = "..."
+
+[igor]
+backend = "ollama"              # ollama | gateway | gateway-openai | anthropic | openai
+model   = "hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0"
+# api_key           = "sk-..."  # anthropic and openai backends
+# base_url          = "..."     # override the upstream base URL
+# listen            = "127.0.0.1:8788"
+# max_tokens        = 16384
+# incoming_token    = "..."     # require this bearer token from the client
+# anthropic_version = "2023-06-01"
+# idle_timeout      = "5m"      # give up on an upstream silent for this long
+# debug             = true      # log upstream requests and answers
+```
+
+If `ai.toml` holds an `api_key`, make it readable only by you (`chmod 600`).
+
+igor finds `ai.toml` the way the client does:
+
+1. `$ATUIN_CONFIG_DIR/ai.toml`
+2. `$ATUIN_HOME/ai.toml`, when `ATUIN_HOME` is an absolute path
+3. `~/.atuin/ai.toml`
+
+To read a different file, set `IGOR_ATUIN_CONFIG` to its path. A missing file is fine: igor runs on defaults and environment variables.
+
+### Listen address
+
+igor binds the host and port of `endpoint`. To bind something else, set `listen` or `IGOR_LISTEN`. igor serves plain HTTP, so an `endpoint` with any scheme other than `http://` is an error unless `listen` is set.
+
+### Model selection
+
+The top-level `model` in `ai.toml`, the `ATUIN_AI__MODEL` variable, and the client's `/model` picker set the model per request. A per-request model overrides `[igor].model` and is passed upstream as is. `GET /api/cli/models` lists igor's configured model as the only choice.
+
+When `IGOR_BACKEND` selects a different backend than the file's `backend`, igor ignores the file's `model`, `base_url` and `api_key`, since they belong to the other backend.
+
+### Environment variables
+
+| Variable | `[igor]` key | Default | Meaning |
+| --- | --- | --- | --- |
+| `IGOR_BACKEND` | `backend` | `ollama` | `ollama`, `gateway`, `gateway-openai`, `anthropic`, or `openai` |
+| `IGOR_MODEL` | `model` | per backend | Default model id, e.g. `claude-opus-4-8`, `gpt-4o` |
+| `IGOR_LISTEN` | `listen` | from `endpoint`, else `127.0.0.1:8788` | Bind address |
+| `IGOR_API_KEY` | `api_key` | none | Key for the `anthropic` and `openai` backends |
+| `IGOR_BASE_URL` | `base_url` | per backend | Upstream base URL |
+| `IGOR_MAX_TOKENS` | `max_tokens` | `16384` | Maximum response tokens; a truncated answer ends with a note to raise it |
+| `IGOR_INCOMING_TOKEN` | `incoming_token` | none | Bearer token the client must send |
+| `IGOR_ANTHROPIC_VERSION` | `anthropic_version` | `2023-06-01` | `anthropic-version` header on the Anthropic wire |
+| `IGOR_IDLE_TIMEOUT` | `idle_timeout` | `5m` | Go duration, greater than zero; how long an upstream stream may stay silent |
+| `IGOR_DEBUG` | `debug` | `false` | Log the full upstream request and assembled answer of each turn |
+| `IGOR_ATUIN_CONFIG` | none | see lookup order | Path of the config file to read |
+| `OLLAMA_HOST` | none | `http://localhost:11434` | Ollama address, as the `ollama` CLI reads it |
+| `ANTHROPIC_API_KEY` | none | none | Fallback key for the `anthropic` backend |
+| `OPENAI_API_KEY` | none | none | Fallback key for the `openai` backend |
+
+`OLLAMA_HOST` accepts a full URL, `host:port`, or a bare host such as `gpu-box`; a value without a port gets Ollama's default port 11434.
+
+### Backends
+
+- **`ollama`** (default): local models through Ollama's OpenAI-compatible endpoint. No API key, so there are no provider secrets to leak.
+- **`gateway`**: exe.dev gateway, Anthropic dialect, no key.
+- **`gateway-openai`**: exe.dev gateway, OpenAI dialect, no key.
+- **`anthropic`**: `api.anthropic.com`; set `IGOR_API_KEY` or `ANTHROPIC_API_KEY`.
+- **`openai`**: `api.openai.com`; set `IGOR_API_KEY` or `OPENAI_API_KEY`.
+
+For the `ollama` backend, pick a model that supports tool calling, such as the default Gemma, `qwen2.5-coder` or `mistral-nemo`, so the client's file and shell tools work. Run `ollama pull MODEL` first.
+
+These commands start igor with different upstreams:
+
+```sh
+# a different local Ollama model
+IGOR_MODEL=qwen2.5-coder igor
+
+# exe.dev gateway with a specific Claude model
+IGOR_BACKEND=gateway IGOR_MODEL=claude-opus-4-8 igor
+
+# your own OpenAI key
+IGOR_BACKEND=openai IGOR_API_KEY=sk-... IGOR_MODEL=gpt-4o igor
+```
+
+See the [gateway model list](https://exe.dev/llm-gateway-models) for valid gateway model ids.
+
+### Atuin v18.24 and earlier
+
+Atuin up to v18.24 has the AI client built in and reads `[ai]` from its `config.toml`. When igor finds no `ai.toml`, it reads `config.toml` instead: `$ATUIN_CONFIG_DIR/config.toml`, then `$XDG_CONFIG_HOME/atuin/config.toml`, then `~/.config/atuin/config.toml`. igor takes the listen address from `[ai].endpoint` and its settings from `[ai.igor]`, with the same keys as `[igor]`:
+
+```toml
+[ai]
+endpoint = "http://127.0.0.1:8788"
+api_token = "local"   # any non-empty value skips the Atuin Hub login
+
+[ai.igor]
+backend = "ollama"
+```
+
+igor never merges the two files: the first one found wins.
+
+## Security
+
+igor accepts connections from the local machine only, unless you set `incoming_token`. If the listen address is not loopback (`127.0.0.0/8`, `::1`, `localhost`) and no token is set, igor refuses to start. An empty host, as in `:8788`, counts as non-loopback.
+
+igor refuses browser requests, so a web page cannot drive it:
+
+- A request with an `Origin` header gets 403.
+- On a loopback listener, a `Host` other than a loopback address or `localhost` gets 403, which blocks DNS rebinding.
+- A chat request without `Content-Type: application/json` gets 415.
+- A chat request body over 16 MiB gets 413.
+
+To require a token, set the same value in both tables of `ai.toml`:
+
+```toml
+endpoint = "http://127.0.0.1:8788"
+api_token = "SHARED_TOKEN"
+
+[igor]
+incoming_token = "SHARED_TOKEN"
+```
+
+Replace `SHARED_TOKEN` with a random value, for example the output of `openssl rand -hex 32`. igor never adopts `api_token` as its own token; set both keys. The client then sends `Authorization: Bearer SHARED_TOKEN`, and igor rejects `/api/cli/chat` and `/api/cli/models` requests without it with 401.
+
+## Check the server
+
+`/healthz` reports the upstream wire, the default model and igor's version:
+
+```sh
+curl -s http://127.0.0.1:8788/healthz
+# {"model":"hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0","status":"ok","version":"v0.1.0","wire":"openai"}
+```
+
+`GET /api/cli/models` returns the model list the client's `/model` picker shows.
+
+## Debug igor
+
+igor logs to stderr. To log, for every turn, the full upstream request body and the assembled answer (text and tool calls), set `IGOR_DEBUG=true` or `debug = true` in `[igor]`:
+
+```sh
+IGOR_DEBUG=true igor
+```
+
+Debug logs include prompts, message history and tool inputs in full. Keep debug off in shared environments.
 
 ## Run in the background
 
-igor is a long-lived daemon, so you'll usually want it running in the
-background and surviving logout/reboot. Pick whichever fits your machine.
+igor is a long-lived daemon. Pick the supervisor that fits your machine.
 
 ### systemd (Linux)
 
-Drop a user service at `~/.config/systemd/user/igor.service`:
+Create a user service at `~/.config/systemd/user/igor.service`:
 
 ```ini
 [Unit]
-Description=igor — Atuin AI ↔ local/upstream LLM bridge
+Description=igor, a server for Atuin AI
 After=network-online.target
 
 [Service]
 ExecStart=%h/.local/bin/igor
 Restart=on-failure
-# Configure via env here, or rely on ~/.config/atuin/config.toml
+# Settings come from ~/.atuin/ai.toml; environment variables override them.
 # Environment=IGOR_BACKEND=gateway
 # Environment=IGOR_MODEL=claude-opus-4-8
 
@@ -72,17 +259,17 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
-Then install the binary somewhere stable, enable, and start it:
+Install the binary, then enable and start the service:
 
 ```sh
-go build -o ~/.local/bin/igor ./cmd/igor
+GOBIN=~/.local/bin go install github.com/AnomalRoil/igor-ai/cmd/igor@latest
 systemctl --user daemon-reload
 systemctl --user enable --now igor
-# survive logout (start at boot, no active session needed):
+# keep it running after logout, and start it at boot
 loginctl enable-linger "$USER"
 
-systemctl --user status igor      # check it's running
-journalctl --user -u igor -f      # follow logs
+systemctl --user status igor
+journalctl --user -u igor -f
 ```
 
 ### launchd (macOS)
@@ -105,154 +292,25 @@ Create `~/Library/LaunchAgents/dev.exe.igor.plist`:
 </plist>
 ```
 
+Install the binary and load the agent:
+
 ```sh
-go build -o /usr/local/bin/igor ./cmd/igor
+GOBIN=/usr/local/bin go install github.com/AnomalRoil/igor-ai/cmd/igor@latest
 launchctl load ~/Library/LaunchAgents/dev.exe.igor.plist
 ```
 
-### nohup (quick and dirty)
+### nohup
 
-No supervisor, won't restart on crash or reboot — fine for a quick try:
-
-```sh
-nohup ./igor > igor.log 2>&1 &
-```
-
-## Point Atuin at it
-
-In `~/.config/atuin/config.toml`:
-
-```toml
-[ai]
-endpoint = "http://127.0.0.1:8788"
-api_token = "local"   # any non-empty value; this bypasses Atuin Hub login
-```
-
-Setting `api_token` makes the Atuin CLI send it as a bearer token and skip the
-Hub OAuth flow entirely. igor ignores the value unless you set
-`IGOR_INCOMING_TOKEN` (see below).
-
-## Configuration
-
-igor can be configured two ways, merged in increasing order of precedence:
-
-1. **Backend preset defaults**
-2. **Atuin's own `config.toml`** — an `[ai.igor]` table (see below)
-3. **Environment variables** (`IGOR_*`) — always win, useful for one-off runs
-
-### One config file (recommended)
-
-Atuin ignores config keys it doesn't recognise, so you can keep everything in
-`~/.config/atuin/config.toml` and avoid a second config source:
-
-```toml
-[ai]
-endpoint = "http://127.0.0.1:8788"
-api_token = "local"
-
-[ai.igor]
-backend = "ollama"             # ollama | gateway | gateway-openai | anthropic | openai
-model   = "hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0"
-# api_key       = "sk-..."     # for the anthropic / openai backends
-# listen        = "127.0.0.1:8788"
-# base_url      = "..."        # override the upstream base URL
-# max_tokens    = 16384
-# incoming_token = "..."       # require this bearer token from Atuin
-# debug         = true         # log upstream requests and answers
-```
-
-igor reads `[ai].endpoint` to **derive its own listen address**, so the two
-can't drift — set the endpoint once and igor binds the matching host:port
-(override with `[ai.igor].listen` or `IGOR_LISTEN` if you want them to differ).
-
-igor finds the file the same way Atuin does: `$ATUIN_CONFIG_DIR/config.toml`,
-then `$XDG_CONFIG_HOME/atuin/config.toml`, then `~/.config/atuin/config.toml`
-(or set `IGOR_ATUIN_CONFIG` to point at it explicitly). A missing file is fine.
-
-### Environment variables
-
-Every `[ai.igor]` key has an env-var equivalent that overrides it:
-
-| Variable | `[ai.igor]` key | Default | Meaning |
-| --- | --- | --- | --- |
-| `IGOR_BACKEND` | `backend` | `ollama` | `ollama`, `gateway`, `gateway-openai`, `anthropic`, or `openai` |
-| `IGOR_MODEL` | `model` | per-backend | Model id (e.g. `claude-opus-4-8`, `gpt-4o`) |
-| `IGOR_LISTEN` | `listen` | from endpoint, else `127.0.0.1:8788` | Bind address |
-| `IGOR_API_KEY` | `api_key` | — | Key for the `anthropic` / `openai` backends |
-| `IGOR_BASE_URL` | `base_url` | per-backend | Override the upstream base URL |
-| `IGOR_MAX_TOKENS` | `max_tokens` | `16384` | Max response tokens |
-| `IGOR_INCOMING_TOKEN` | `incoming_token` | — | If set, require this bearer token from Atuin |
-| `IGOR_DEBUG` | `debug` | `false` | Verbose logging: full upstream request body and assembled answer per turn |
-
-For the direct backends the key may also come from `ANTHROPIC_API_KEY` /
-`OPENAI_API_KEY`.
-
-### Backends
-
-- **`ollama`** (default) — local models via [Ollama](https://ollama.com)'s
-  OpenAI-compatible endpoint, default model
-  `hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0`. **No API key**, so nothing
-  leaves your machine and there are no provider secrets to leak. Honors
-  `OLLAMA_HOST` (defaults to `http://localhost:11434`).
-- **`gateway`** — exe.dev gateway, Anthropic dialect, no key needed.
-- **`gateway-openai`** — exe.dev gateway, OpenAI dialect, no key needed.
-- **`anthropic`** — `api.anthropic.com`; set `IGOR_API_KEY` (or `ANTHROPIC_API_KEY`).
-- **`openai`** — `api.openai.com`; set `IGOR_API_KEY` (or `OPENAI_API_KEY`).
-
-### Choosing a model
+Without a supervisor, igor does not restart after a crash or reboot. This is fine for a quick try:
 
 ```sh
-# default: local Ollama with the bundled default model (no flags needed)
-./igor
-
-# a different local Ollama model
-IGOR_MODEL=qwen2.5-coder ./igor
-
-# exe.dev gateway with a specific Claude model
-IGOR_BACKEND=gateway IGOR_MODEL=claude-opus-4-8 ./igor
-
-# your own OpenAI key
-IGOR_BACKEND=openai IGOR_API_KEY=sk-... IGOR_MODEL=gpt-4o ./igor
+nohup igor > igor.log 2>&1 &
 ```
 
-> For the `ollama` backend, pick a model that supports tool calling (e.g. the
-> default Gemma, `qwen2.5-coder`, `mistral-nemo`) so Atuin's file/shell tools
-> work. `ollama pull <model>` first.
-
-Atuin can also override the model per session via `ATUIN_AI__MODEL`, which it
-sends as `config.model`; that takes precedence over `IGOR_MODEL`.
-
-See the [gateway model list](https://exe.dev/llm-gateway-models) for valid ids.
-
-### Debugging
-
-igor logs to stderr via `slog`. Set `IGOR_DEBUG=true` (or `debug = true` in
-`[ai.igor]`) to raise the level to `DEBUG`, which logs, for every turn, the full
-upstream request body sent to the provider and the assembled assistant answer
-(text plus any tool calls) — so you can see exactly what goes out and comes back.
-
-```sh
-IGOR_DEBUG=true ./igor
-```
-
-> Debug logs include prompts, message history and tool inputs in full. Keep it
-> off in shared environments.
-
-## Health check
-
-```sh
-curl -s http://127.0.0.1:8788/healthz
-# {"status":"ok","wire":"anthropic","model":"claude-sonnet-4-6"}
-```
-
-## Tests
+## Run the tests
 
 ```sh
 go test ./...
 ```
 
-The suite covers SSE parsing, tool-schema contracts, Anthropic↔OpenAI message
-translation, and end-to-end `/api/cli/chat` flows against mock upstreams (both
-dialects). The Atuin repo carries matching contract tests
-(`crates/atuin-ai/src/tui/state.rs`, module `igor_contract_tests`) that pin the
-request wire format igor depends on.
+The suite covers SSE parsing, tool-schema contracts, Anthropic and OpenAI message translation, history repair, and end-to-end `/api/cli/chat` flows against mock upstreams on both wires.
