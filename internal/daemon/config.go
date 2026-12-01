@@ -271,18 +271,49 @@ func atuinConfigPath() string {
 	return filepath.Join(home, ".config", "atuin", "config.toml")
 }
 
-// ollamaBase resolves the Ollama base URL. It honors the standard OLLAMA_HOST
-// variable (which may be "host:port", "host", or a full URL) so igor-ai talks
-// to the same instance as the `ollama` CLI, and falls back to the default.
+// ollamaBase resolves the Ollama base URL from OLLAMA_HOST the way Ollama's
+// envconfig.ConnectableHost does, so igor talks to the same instance as the ollama CLI.
 func ollamaBase(e env) string {
-	host := strings.TrimSpace(e.get("OLLAMA_HOST"))
-	if host == "" {
+	s := strings.TrimSpace(e.get("OLLAMA_HOST"))
+	if s == "" {
 		return ollamaBaseDefault
 	}
-	if !strings.Contains(host, "://") {
-		host = "http://" + host
+	defaultPort := "11434"
+	scheme, hostport, ok := strings.Cut(s, "://")
+	switch {
+	case !ok:
+		scheme, hostport = "http", s
+		if s == "ollama.com" {
+			scheme, hostport = "https", "ollama.com:443"
+		}
+	case scheme == "http":
+		defaultPort = "80"
+	case scheme == "https":
+		defaultPort = "443"
 	}
-	return strings.TrimRight(host, "/")
+	hostport, path, _ := strings.Cut(hostport, "/")
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		host, port = "127.0.0.1", defaultPort
+		if ip := net.ParseIP(strings.Trim(hostport, "[]")); ip != nil {
+			host = ip.String()
+		} else if hostport != "" {
+			host = hostport
+		}
+	}
+	// Unspecified bind addresses aren't connectable everywhere (Windows), so
+	// map them to loopback like Ollama's envconfig.ConnectableHost.
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		host = "::1"
+		if ip.To4() != nil {
+			host = "127.0.0.1"
+		}
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		port = defaultPort
+	}
+	u := url.URL{Scheme: scheme, Host: net.JoinHostPort(host, port), Path: path}
+	return strings.TrimRight(u.String(), "/")
 }
 
 // hostPortFromEndpoint extracts a bind address (host:port) from a URL like

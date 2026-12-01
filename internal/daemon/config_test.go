@@ -153,20 +153,31 @@ func TestBuildConfig_Ollama(t *testing.T) {
 	}
 }
 
-func TestBuildConfig_OllamaHostEnv(t *testing.T) {
-	cases := map[string]string{
-		"192.168.1.5:11434":      "http://192.168.1.5:11434",
-		"http://gpu-box:11434/":  "http://gpu-box:11434",
-		"https://ollama.lan:443": "https://ollama.lan:443",
+func TestOllamaBase(t *testing.T) {
+	tests := []struct {
+		name, host, want string
+	}{
+		{"unset", "", ollamaBaseDefault},
+		{"host and port", "192.168.1.5:11434", "http://192.168.1.5:11434"},
+		{"bare host", "gpu-box", "http://gpu-box:11434"},
+		{"unspecified IPv4", "0.0.0.0", "http://127.0.0.1:11434"},
+		{"unspecified IPv6", "[::]:8080", "http://[::1]:8080"},
+		{"bracketed IPv6", "[::1]", "http://[::1]:11434"},
+		{"empty host", ":11434", "http://:11434"},
+		{"unspecified with scheme", "http://0.0.0.0:11434", "http://127.0.0.1:11434"},
+		{"http URL with trailing slash", "http://gpu-box:11434/", "http://gpu-box:11434"},
+		{"http URL without port", "http://gpu-box", "http://gpu-box:80"},
+		{"https URL", "https://ollama.lan:443", "https://ollama.lan:443"},
+		{"https URL without port", "https://ollama.lan", "https://ollama.lan:443"},
+		{"path kept", "gpu-box:8080/proxy", "http://gpu-box:8080/proxy"},
+		{"invalid port", "gpu-box:99999", "http://gpu-box:11434"},
 	}
-	for host, want := range cases {
-		c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "ollama", "OLLAMA_HOST": host})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if c.BaseURL != want {
-			t.Errorf("OLLAMA_HOST=%q -> base %q, want %q", host, c.BaseURL, want)
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ollamaBase(mapEnv{"OLLAMA_HOST": tt.host}); got != tt.want {
+				t.Errorf("ollamaBase(OLLAMA_HOST=%q) = %q, want %q", tt.host, got, tt.want)
+			}
+		})
 	}
 }
 
