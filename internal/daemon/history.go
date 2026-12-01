@@ -104,17 +104,23 @@ func repairToolPairing(msgs []json.RawMessage) []json.RawMessage {
 }
 
 // dropBlankMessages applies dropBlankText to every user and assistant
-// message, except a final user message: dropping it would turn the previous
-// answer into a prefill.
+// message. A final user message is never dropped: the previous answer would
+// become a prefill.
 func dropBlankMessages(msgs []json.RawMessage) []json.RawMessage {
 	out := make([]json.RawMessage, 0, len(msgs))
 	for i, rm := range msgs {
-		if role := roleOf(rm); role == "assistant" || role == "user" && i < len(msgs)-1 {
-			if rm = dropBlankText(rm); rm == nil {
-				continue
-			}
+		role := roleOf(rm)
+		if role != "assistant" && role != "user" {
+			out = append(out, rm)
+			continue
 		}
-		out = append(out, rm)
+		cleaned := dropBlankText(rm)
+		if cleaned == nil && role == "user" && i == len(msgs)-1 {
+			cleaned = rm
+		}
+		if cleaned != nil {
+			out = append(out, cleaned)
+		}
 	}
 	return out
 }
