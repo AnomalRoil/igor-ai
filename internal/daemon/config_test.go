@@ -8,7 +8,7 @@ type mapEnv map[string]string
 func (m mapEnv) get(k string) string { return m[k] }
 
 func TestBuildConfig_OllamaDefault(t *testing.T) {
-	c, err := buildConfig(atuinConfig{}, mapEnv{})
+	c, err := buildConfig(fileSettings{}, mapEnv{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestBuildConfig_OllamaDefault(t *testing.T) {
 }
 
 func TestBuildConfig_Gateway(t *testing.T) {
-	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "gateway"})
+	c, err := buildConfig(fileSettings{}, mapEnv{"IGOR_BACKEND": "gateway"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestBuildConfig_Gateway(t *testing.T) {
 }
 
 func TestBuildConfig_GatewayOpenAI(t *testing.T) {
-	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "gateway-openai"})
+	c, err := buildConfig(fileSettings{}, mapEnv{"IGOR_BACKEND": "gateway-openai"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,10 +56,10 @@ func TestBuildConfig_GatewayOpenAI(t *testing.T) {
 }
 
 func TestBuildConfig_DirectAnthropicRequiresKey(t *testing.T) {
-	if _, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "anthropic"}); err == nil {
+	if _, err := buildConfig(fileSettings{}, mapEnv{"IGOR_BACKEND": "anthropic"}); err == nil {
 		t.Fatal("expected error when key missing")
 	}
-	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "anthropic", "IGOR_API_KEY": "sk-123"})
+	c, err := buildConfig(fileSettings{}, mapEnv{"IGOR_BACKEND": "anthropic", "IGOR_API_KEY": "sk-123"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestBuildConfig_DirectAnthropicRequiresKey(t *testing.T) {
 }
 
 func TestBuildConfig_AnthropicProviderEnvKey(t *testing.T) {
-	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "anthropic", "ANTHROPIC_API_KEY": "from-anthropic-env"})
+	c, err := buildConfig(fileSettings{}, mapEnv{"IGOR_BACKEND": "anthropic", "ANTHROPIC_API_KEY": "from-anthropic-env"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,11 +79,12 @@ func TestBuildConfig_AnthropicProviderEnvKey(t *testing.T) {
 }
 
 func TestBuildConfig_EnvOverrides(t *testing.T) {
-	c, err := buildConfig(atuinConfig{}, mapEnv{
-		"IGOR_BACKEND":    "gateway",
-		"IGOR_MODEL":      "claude-opus-4-8",
-		"IGOR_LISTEN":     "0.0.0.0:9999",
-		"IGOR_MAX_TOKENS": "256",
+	c, err := buildConfig(fileSettings{}, mapEnv{
+		"IGOR_BACKEND":        "gateway",
+		"IGOR_MODEL":          "claude-opus-4-8",
+		"IGOR_LISTEN":         "0.0.0.0:9999",
+		"IGOR_MAX_TOKENS":     "256",
+		"IGOR_INCOMING_TOKEN": "secret",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +96,7 @@ func TestBuildConfig_EnvOverrides(t *testing.T) {
 
 func TestBuildConfig_Debug(t *testing.T) {
 	// Default is off.
-	c, err := buildConfig(atuinConfig{}, mapEnv{})
+	c, err := buildConfig(fileSettings{}, mapEnv{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +105,7 @@ func TestBuildConfig_Debug(t *testing.T) {
 	}
 
 	// Env enables it.
-	c, err = buildConfig(atuinConfig{}, mapEnv{"IGOR_DEBUG": "true"})
+	c, err = buildConfig(fileSettings{}, mapEnv{"IGOR_DEBUG": "true"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,8 +115,8 @@ func TestBuildConfig_Debug(t *testing.T) {
 
 	// File enables it; env overrides back to off.
 	tru := true
-	file := atuinConfig{}
-	file.AI.Igor.Debug = &tru
+	file := fileSettings{}
+	file.igor.Debug = &tru
 	c, err = buildConfig(file, mapEnv{"IGOR_DEBUG": "false"})
 	if err != nil {
 		t.Fatal(err)
@@ -125,14 +126,14 @@ func TestBuildConfig_Debug(t *testing.T) {
 	}
 
 	// Invalid env value is an error.
-	if _, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_DEBUG": "nope"}); err == nil {
+	if _, err := buildConfig(fileSettings{}, mapEnv{"IGOR_DEBUG": "nope"}); err == nil {
 		t.Errorf("expected error for invalid IGOR_DEBUG")
 	}
 }
 
 func TestBuildConfig_Ollama(t *testing.T) {
 	// Local backend: OpenAI wire, no key required (no secrets to leak).
-	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "ollama"})
+	c, err := buildConfig(fileSettings{}, mapEnv{"IGOR_BACKEND": "ollama"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +183,7 @@ func TestOllamaBase(t *testing.T) {
 }
 
 func TestBuildConfig_OllamaModelOverride(t *testing.T) {
-	c, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "ollama", "IGOR_MODEL": "qwen2.5-coder"})
+	c, err := buildConfig(fileSettings{}, mapEnv{"IGOR_BACKEND": "ollama", "IGOR_MODEL": "qwen2.5-coder"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +193,7 @@ func TestBuildConfig_OllamaModelOverride(t *testing.T) {
 }
 
 func TestBuildConfig_UnknownBackend(t *testing.T) {
-	if _, err := buildConfig(atuinConfig{}, mapEnv{"IGOR_BACKEND": "llama"}); err == nil {
+	if _, err := buildConfig(fileSettings{}, mapEnv{"IGOR_BACKEND": "llama"}); err == nil {
 		t.Fatal("expected error for unknown backend")
 	}
 }

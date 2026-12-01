@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -23,6 +25,9 @@ const (
 
 // Config is the full daemon configuration.
 type Config struct {
+	// ConfigFile is the config file igor read, or "" when none was found.
+	ConfigFile string
+
 	// Listen is the address the daemon binds, e.g. "127.0.0.1:8788".
 	Listen string
 
@@ -76,21 +81,28 @@ const (
 	defaultOllamaMdl  = "hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0"
 )
 
-// atuinConfig is the subset of Atuin's config.toml that igor reads. Atuin
-// does not use `deny_unknown_fields`, so the nested `[ai.igor]` table is
-// ignored by Atuin itself while letting users keep all configuration in one
-// place.
-type atuinConfig struct {
-	AI struct {
-		// Endpoint is Atuin's `[ai].endpoint` — the URL the CLI POSTs to. We
-		// use it to derive igor-ai's listen address so the two can't drift.
-		Endpoint string `toml:"endpoint"`
-		// Igor is the igor-ai-specific `[ai.igor]` table.
-		Igor igorSection `toml:"igor"`
+// clientFile is the client config file igor reads, in either shape: the
+// atuin-ai client's ai.toml (top-level endpoint, igor's own [igor] table) or a
+// legacy Atuin <= v18.24 config.toml ([ai].endpoint and [ai.igor]). Neither
+// client rejects unknown keys, so igor's table can live in the client's file.
+type clientFile struct {
+	Endpoint string      `toml:"endpoint"`
+	Igor     igorSection `toml:"igor"`
+	AI       *struct {
+		Endpoint string      `toml:"endpoint"`
+		Igor     igorSection `toml:"igor"`
 	} `toml:"ai"`
 }
 
-// igorSection mirrors the env-var configuration, keyed for `[ai.igor]`.
+// fileSettings is what igor takes from the config file, whichever its shape.
+type fileSettings struct {
+	path     string
+	table    string // "[igor]" or "[ai.igor]", for error messages
+	endpoint string
+	igor     igorSection
+}
+
+// igorSection mirrors the env-var configuration.
 type igorSection struct {
 	Backend          string `toml:"backend"`
 	Model            string `toml:"model"`
@@ -107,13 +119,15 @@ type igorSection struct {
 // LoadConfig builds a Config by merging, in increasing order of precedence:
 //
 //  1. backend preset defaults
-//  2. Atuin's config.toml ([ai].endpoint and the [ai.igor] table)
+//  2. the client config file: atuin-ai's ai.toml ([igor] table), else
+//     Atuin's legacy config.toml ([ai.igor] table)
 //  3. environment variables (IGOR_*)
 //
 // Recognised backends: ollama (default), gateway, gateway-openai, anthropic,
-// openai.
+// openai. Config.ConfigFile names the file read, if any.
 func LoadConfig() (*Config, error) {
-	file, err := loadAtuinConfig()
+	home, _ := os.UserHomeDir() // without a home, only env-based paths apply
+	file, err := loadClientFile(osEnv{}, home)
 	if err != nil {
 		return nil, err
 	}
@@ -127,8 +141,8 @@ type osEnv struct{}
 
 func (osEnv) get(k string) string { return os.Getenv(k) }
 
-func buildConfig(file atuinConfig, e env) (*Config, error) {
-	ig := file.AI.Igor
+func buildConfig(file fileSettings, e env) (*Config, error) {
+	ig := file.igor
 
 	// (1) backend: env > file > default.
 	fileBackend := strings.ToLower(firstNonEmpty(ig.Backend, "ollama"))
@@ -139,6 +153,7 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 	}
 
 	c := &Config{
+		ConfigFile:       file.path,
 		MaxTokens:        defaultMaxTokens,
 		AnthropicVersion: anthropicVersion,
 	}
@@ -173,17 +188,10 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 		return nil, fmt.Errorf("unknown backend %q (want gateway, gateway-openai, anthropic, openai, or ollama)", backend)
 	}
 
-	// Listen: default < endpoint-derived < file [ai.igor].listen < env.
-	c.Listen = defaultListen
-	if hp := hostPortFromEndpoint(file.AI.Endpoint); hp != "" {
-		c.Listen = hp
-	}
-
-	// (2) file [ai.igor] overrides.
+	// (2) file overrides.
 	c.Model = firstNonEmpty(ig.Model, c.Model)
 	c.BaseURL = firstNonEmpty(ig.BaseURL, c.BaseURL)
 	c.APIKey = firstNonEmpty(ig.APIKey, c.APIKey)
-	c.Listen = firstNonEmpty(ig.Listen, c.Listen)
 	c.IncomingToken = firstNonEmpty(ig.IncomingToken, c.IncomingToken)
 	c.AnthropicVersion = firstNonEmpty(ig.AnthropicVersion, c.AnthropicVersion)
 	if ig.Debug != nil {
@@ -191,14 +199,14 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 	}
 	if ig.MaxTokens != nil {
 		if *ig.MaxTokens <= 0 {
-			return nil, fmt.Errorf("invalid [ai.igor] max_tokens %d", *ig.MaxTokens)
+			return nil, fmt.Errorf("invalid %s max_tokens %d in %s", file.table, *ig.MaxTokens, file.path)
 		}
 		c.MaxTokens = *ig.MaxTokens
 	}
 	if ig.IdleTimeout != "" {
 		d, err := parseIdleTimeout(ig.IdleTimeout)
 		if err != nil {
-			return nil, fmt.Errorf("invalid [ai.igor] idle_timeout: %w", err)
+			return nil, fmt.Errorf("invalid %s idle_timeout in %s: %w", file.table, file.path, err)
 		}
 		c.idleTimeout = d
 	}
@@ -206,7 +214,6 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 	// (3) environment overrides (highest precedence).
 	c.BaseURL = firstNonEmpty(e.get("IGOR_BASE_URL"), c.BaseURL)
 	c.Model = firstNonEmpty(e.get("IGOR_MODEL"), c.Model)
-	c.Listen = firstNonEmpty(e.get("IGOR_LISTEN"), c.Listen)
 	c.IncomingToken = firstNonEmpty(e.get("IGOR_INCOMING_TOKEN"), c.IncomingToken)
 	c.AnthropicVersion = firstNonEmpty(e.get("IGOR_ANTHROPIC_VERSION"), c.AnthropicVersion)
 	if v := e.get("IGOR_DEBUG"); v != "" {
@@ -231,6 +238,10 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 		c.idleTimeout = d
 	}
 
+	// Listen: explicit env or file value, else derived from the endpoint the
+	// client posts to, so the two can't drift.
+	c.Listen = firstNonEmpty(e.get("IGOR_LISTEN"), ig.Listen, hostPortFromEndpoint(file.endpoint), defaultListen)
+
 	// API key resolution: env IGOR_API_KEY > file api_key > provider-specific env.
 	c.APIKey = firstNonEmpty(e.get("IGOR_API_KEY"), c.APIKey)
 	if c.APIKey == "" {
@@ -245,7 +256,7 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 	c.BaseURL = strings.TrimRight(c.BaseURL, "/")
 
 	if (backend == "anthropic" || backend == "openai") && c.APIKey == "" {
-		return nil, fmt.Errorf("backend %q requires an API key (set [ai.igor] api_key or IGOR_API_KEY)", backend)
+		return nil, fmt.Errorf("backend %q requires an API key (set api_key in %s or IGOR_API_KEY)", backend, firstNonEmpty(file.table, "[igor]"))
 	}
 
 	return c, nil
@@ -262,44 +273,92 @@ func parseIdleTimeout(s string) (time.Duration, error) {
 	return d, nil
 }
 
-// loadAtuinConfig locates and parses Atuin's config.toml. A missing file is not
-// an error — igor-ai falls back to defaults and env vars. The lookup mirrors
-// Atuin: $IGOR_ATUIN_CONFIG, then $ATUIN_CONFIG_DIR/config.toml, then
-// $XDG_CONFIG_HOME/atuin/config.toml, then ~/.config/atuin/config.toml.
-func loadAtuinConfig() (atuinConfig, error) {
-	var cfg atuinConfig
-	path := atuinConfigPath()
+// loadClientFile reads the first config file found: $IGOR_ATUIN_CONFIG, else
+// atuin-ai's ai.toml, else Atuin's legacy config.toml. The files are never
+// merged. A missing file is not an error: igor falls back to defaults and env.
+func loadClientFile(e env, home string) (fileSettings, error) {
+	path := e.get("IGOR_ATUIN_CONFIG")
 	if path == "" {
-		return cfg, nil
+		path = aiTOMLPath(e, home)
+	}
+	if path == "" {
+		path = legacyConfigPath(e, home)
+	}
+	if path == "" {
+		return fileSettings{}, nil
 	}
 	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fileSettings{}, nil
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return cfg, nil
-		}
-		return cfg, fmt.Errorf("reading %s: %w", path, err)
+		return fileSettings{}, fmt.Errorf("reading %s: %w", path, err)
 	}
-	if err := toml.Unmarshal(data, &cfg); err != nil {
-		return cfg, fmt.Errorf("parsing %s: %w", path, err)
+	var raw clientFile
+	if err := toml.Unmarshal(data, &raw); err != nil {
+		return fileSettings{}, fmt.Errorf("parsing %s: %w", path, err)
 	}
-	return cfg, nil
+	// atuin-ai rejects an [ai] table, so its presence marks a legacy file.
+	if raw.AI != nil {
+		return fileSettings{path: path, table: "[ai.igor]", endpoint: raw.AI.Endpoint, igor: raw.AI.Igor}, nil
+	}
+	return fileSettings{path: path, table: "[igor]", endpoint: raw.Endpoint, igor: raw.Igor}, nil
 }
 
-func atuinConfigPath() string {
-	if p := os.Getenv("IGOR_ATUIN_CONFIG"); p != "" {
-		return p
+// aiTOMLPath returns the ai.toml the atuin-ai client reads, or "" when it
+// doesn't exist. It mirrors config_path in the client's dirs.rs.
+func aiTOMLPath(e env, home string) string {
+	if d := e.get("ATUIN_CONFIG_DIR"); d != "" {
+		return existing(filepath.Join(d, "ai.toml"))
 	}
-	if d := os.Getenv("ATUIN_CONFIG_DIR"); d != "" {
+	if d := e.get("ATUIN_HOME"); filepath.IsAbs(d) {
+		return existing(filepath.Join(d, "ai.toml"))
+	}
+	legacy := e.get("XDG_CONFIG_HOME")
+	if !filepath.IsAbs(legacy) {
+		legacy = ""
+		if home != "" {
+			legacy = filepath.Join(home, ".config")
+		}
+	}
+	// dirs.rs has a third branch for ~/.config/atuin/ai.toml when
+	// XDG_CONFIG_HOME points elsewhere, but it returns the path under
+	// XDG_CONFIG_HOME, which the second branch already found missing.
+	var candidates []string
+	if home != "" {
+		candidates = append(candidates, filepath.Join(home, ".atuin", "ai.toml"))
+	}
+	if legacy != "" {
+		candidates = append(candidates, filepath.Join(legacy, "atuin", "ai.toml"))
+	}
+	for _, p := range candidates {
+		if existing(p) != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+// legacyConfigPath returns Atuin <= v18.24's config.toml location:
+// $ATUIN_CONFIG_DIR, then $XDG_CONFIG_HOME/atuin, then ~/.config/atuin.
+func legacyConfigPath(e env, home string) string {
+	if d := e.get("ATUIN_CONFIG_DIR"); d != "" {
 		return filepath.Join(d, "config.toml")
 	}
-	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+	if d := e.get("XDG_CONFIG_HOME"); d != "" {
 		return filepath.Join(d, "atuin", "config.toml")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
+	if home == "" {
 		return ""
 	}
 	return filepath.Join(home, ".config", "atuin", "config.toml")
+}
+
+func existing(path string) string {
+	if _, err := os.Stat(path); err != nil {
+		return ""
+	}
+	return path
 }
 
 // ollamaBase resolves the Ollama base URL from OLLAMA_HOST the way Ollama's

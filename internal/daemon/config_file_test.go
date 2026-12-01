@@ -3,15 +3,24 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
-
-	"github.com/BurntSushi/toml"
 )
 
-const sampleAtuinConfig = `
-# A user's normal Atuin config. The [ai.igor] table is ignored by Atuin
-# itself (no deny_unknown_fields) but read by igor.
+const sampleAITOML = `
+endpoint = "http://127.0.0.1:8790"
+api_token = "local"
+
+[igor]
+backend = "anthropic"
+model = "claude-opus-4-8"
+api_key = "sk-from-file"
+max_tokens = 2048
+idle_timeout = "45s"
+`
+
+const sampleLegacyConfig = `
 [ai]
 enabled = true
 endpoint = "http://127.0.0.1:8790"
@@ -22,32 +31,180 @@ backend = "anthropic"
 model = "claude-opus-4-8"
 api_key = "sk-from-file"
 max_tokens = 2048
+idle_timeout = "45s"
 `
 
-func TestParseAtuinConfig_IgorSection(t *testing.T) {
-	var cfg atuinConfig
-	if err := decodeTOML(t, sampleAtuinConfig, &cfg); err != nil {
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AI.Endpoint != "http://127.0.0.1:8790" {
-		t.Errorf("endpoint = %q", cfg.AI.Endpoint)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	ig := cfg.AI.Igor
-	if ig.Backend != "anthropic" || ig.Model != "claude-opus-4-8" || ig.APIKey != "sk-from-file" {
-		t.Errorf("igor section parsed wrong: %+v", ig)
+}
+
+func TestLoadClientFile_Shapes(t *testing.T) {
+	tests := []struct {
+		name, content, table string
+	}{
+		{"ai.toml", sampleAITOML, "[igor]"},
+		{"legacy config.toml", sampleLegacyConfig, "[ai.igor]"},
 	}
-	if ig.MaxTokens == nil || *ig.MaxTokens != 2048 {
-		t.Errorf("max_tokens = %v", ig.MaxTokens)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "igor.toml")
+			writeFile(t, path, tt.content)
+
+			got, err := loadClientFile(mapEnv{"IGOR_ATUIN_CONFIG": path}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.path != path || got.table != tt.table || got.endpoint != "http://127.0.0.1:8790" {
+				t.Errorf("loadClientFile() = %+v, want path %q, table %s, endpoint http://127.0.0.1:8790", got, path, tt.table)
+			}
+			ig := got.igor
+			if ig.Backend != "anthropic" || ig.Model != "claude-opus-4-8" || ig.APIKey != "sk-from-file" || ig.IdleTimeout != "45s" {
+				t.Errorf("loadClientFile().igor = %+v", ig)
+			}
+			if ig.MaxTokens == nil || *ig.MaxTokens != 2048 {
+				t.Errorf("loadClientFile().igor.MaxTokens = %v, want 2048", ig.MaxTokens)
+			}
+		})
+	}
+}
+
+func TestLoadClientFile_Lookup(t *testing.T) {
+	// Paths and env values are relative to a per-case temp root.
+	tests := []struct {
+		name  string
+		env   map[string]string
+		files []string
+		want  string
+	}{
+		{name: "nothing", want: ""},
+		{name: "default ai.toml", files: []string{"home/.atuin/ai.toml"}, want: "home/.atuin/ai.toml"},
+		{
+			name:  "ATUIN_CONFIG_DIR",
+			env:   map[string]string{"ATUIN_CONFIG_DIR": "cfg"},
+			files: []string{"cfg/ai.toml", "home/.atuin/ai.toml"},
+			want:  "cfg/ai.toml",
+		},
+		{
+			name:  "ATUIN_CONFIG_DIR without ai.toml falls back to its config.toml",
+			env:   map[string]string{"ATUIN_CONFIG_DIR": "cfg"},
+			files: []string{"cfg/config.toml", "home/.atuin/ai.toml"},
+			want:  "cfg/config.toml",
+		},
+		{
+			name:  "ATUIN_CONFIG_DIR beats ATUIN_HOME",
+			env:   map[string]string{"ATUIN_CONFIG_DIR": "cfg", "ATUIN_HOME": "ah"},
+			files: []string{"cfg/ai.toml", "ah/ai.toml"},
+			want:  "cfg/ai.toml",
+		},
+		{
+			name:  "ATUIN_HOME",
+			env:   map[string]string{"ATUIN_HOME": "ah"},
+			files: []string{"ah/ai.toml", "home/.atuin/ai.toml"},
+			want:  "ah/ai.toml",
+		},
+		{
+			name:  "ATUIN_HOME without ai.toml falls back to legacy config.toml",
+			env:   map[string]string{"ATUIN_HOME": "ah"},
+			files: []string{"home/.atuin/ai.toml", "home/.config/atuin/config.toml"},
+			want:  "home/.config/atuin/config.toml",
+		},
+		{
+			name:  "relative ATUIN_HOME is ignored",
+			env:   map[string]string{"ATUIN_HOME": "relative/dir"},
+			files: []string{"home/.atuin/ai.toml"},
+			want:  "home/.atuin/ai.toml",
+		},
+		{
+			name:  "XDG_CONFIG_HOME ai.toml",
+			env:   map[string]string{"XDG_CONFIG_HOME": "xdg"},
+			files: []string{"xdg/atuin/ai.toml"},
+			want:  "xdg/atuin/ai.toml",
+		},
+		{
+			name:  "~/.atuin beats XDG_CONFIG_HOME",
+			env:   map[string]string{"XDG_CONFIG_HOME": "xdg"},
+			files: []string{"xdg/atuin/ai.toml", "home/.atuin/ai.toml"},
+			want:  "home/.atuin/ai.toml",
+		},
+		{name: "~/.config/atuin ai.toml", files: []string{"home/.config/atuin/ai.toml"}, want: "home/.config/atuin/ai.toml"},
+		{
+			name:  "~/.config/atuin ai.toml ignored when XDG_CONFIG_HOME is elsewhere",
+			env:   map[string]string{"XDG_CONFIG_HOME": "xdg"},
+			files: []string{"home/.config/atuin/ai.toml", "xdg/atuin/config.toml"},
+			want:  "xdg/atuin/config.toml",
+		},
+		{
+			name:  "ai.toml beats legacy config.toml",
+			files: []string{"home/.atuin/ai.toml", "home/.config/atuin/config.toml"},
+			want:  "home/.atuin/ai.toml",
+		},
+		{name: "legacy config.toml", files: []string{"home/.config/atuin/config.toml"}, want: "home/.config/atuin/config.toml"},
+		{
+			name:  "IGOR_ATUIN_CONFIG overrides",
+			env:   map[string]string{"IGOR_ATUIN_CONFIG": "custom.toml"},
+			files: []string{"custom.toml", "home/.atuin/ai.toml"},
+			want:  "custom.toml",
+		},
+		{
+			name: "missing IGOR_ATUIN_CONFIG is not an error",
+			env:  map[string]string{"IGOR_ATUIN_CONFIG": "missing.toml"},
+			want: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			e := mapEnv{}
+			for k, v := range tt.env {
+				if k != "ATUIN_HOME" || !strings.HasPrefix(v, "relative") {
+					v = filepath.Join(root, v)
+				}
+				e[k] = v
+			}
+			for _, f := range tt.files {
+				writeFile(t, filepath.Join(root, f), "")
+			}
+			want := ""
+			if tt.want != "" {
+				want = filepath.Join(root, tt.want)
+			}
+
+			got, err := loadClientFile(e, filepath.Join(root, "home"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.path != want {
+				t.Errorf("loadClientFile() path = %q, want %q", got.path, want)
+			}
+		})
+	}
+}
+
+func TestLoadClientFile_NeverMerges(t *testing.T) {
+	home := t.TempDir()
+	writeFile(t, filepath.Join(home, ".atuin", "ai.toml"), `endpoint = "http://127.0.0.1:9000"`)
+	writeFile(t, filepath.Join(home, ".config", "atuin", "config.toml"), sampleLegacyConfig)
+
+	got, err := loadClientFile(mapEnv{}, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.igor != (igorSection{}) {
+		t.Errorf("loadClientFile().igor = %+v, want empty: config.toml must not be merged", got.igor)
 	}
 }
 
 func TestBuildConfig_FileProvidesSettings(t *testing.T) {
-	var file atuinConfig
-	if err := decodeTOML(t, sampleAtuinConfig, &file); err != nil {
-		t.Fatal(err)
-	}
+	file := fileSettings{path: "ai.toml", table: "[igor]", endpoint: "http://127.0.0.1:8790"}
+	two := 2048
+	file.igor = igorSection{Backend: "anthropic", Model: "claude-opus-4-8", APIKey: "sk-from-file", MaxTokens: &two, IdleTimeout: "45s"}
 
-	// No env: everything comes from the file.
 	c, err := buildConfig(file, mapEnv{})
 	if err != nil {
 		t.Fatal(err)
@@ -55,84 +212,44 @@ func TestBuildConfig_FileProvidesSettings(t *testing.T) {
 	if c.Wire != wireAnthropic || c.BaseURL != anthropicAPI {
 		t.Errorf("backend from file not applied: %+v", c)
 	}
-	if c.Model != "claude-opus-4-8" || c.APIKey != "sk-from-file" || c.MaxTokens != 2048 {
+	if c.Model != "claude-opus-4-8" || c.APIKey != "sk-from-file" || c.MaxTokens != 2048 || c.idleTimeout != 45*time.Second {
 		t.Errorf("file values not applied: %+v", c)
 	}
-	// Listen derived from [ai].endpoint.
 	if c.Listen != "127.0.0.1:8790" {
-		t.Errorf("listen not derived from endpoint: %q", c.Listen)
+		t.Errorf("Listen = %q, want derived from endpoint 127.0.0.1:8790", c.Listen)
+	}
+	if c.ConfigFile != "ai.toml" {
+		t.Errorf("ConfigFile = %q, want ai.toml", c.ConfigFile)
 	}
 }
 
 func TestBuildConfig_EnvOverridesFile(t *testing.T) {
-	var file atuinConfig
-	if err := decodeTOML(t, sampleAtuinConfig, &file); err != nil {
-		t.Fatal(err)
-	}
+	file := fileSettings{endpoint: "http://127.0.0.1:8790"}
+	file.igor = igorSection{Backend: "anthropic", Model: "claude-opus-4-8", APIKey: "sk-from-file", IdleTimeout: "45s"}
 	c, err := buildConfig(file, mapEnv{
-		"IGOR_MODEL":   "claude-sonnet-4-6",
-		"IGOR_API_KEY": "sk-from-env",
-		"IGOR_LISTEN":  "0.0.0.0:1234",
+		"IGOR_MODEL":          "claude-sonnet-4-6",
+		"IGOR_API_KEY":        "sk-from-env",
+		"IGOR_LISTEN":         "0.0.0.0:1234",
+		"IGOR_INCOMING_TOKEN": "secret",
+		"IGOR_IDLE_TIMEOUT":   "2m",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Model != "claude-sonnet-4-6" {
-		t.Errorf("env model did not override file: %q", c.Model)
-	}
-	if c.APIKey != "sk-from-env" {
-		t.Errorf("env key did not override file: %q", c.APIKey)
-	}
-	if c.Listen != "0.0.0.0:1234" {
-		t.Errorf("env listen did not override derived/file: %q", c.Listen)
+	if c.Model != "claude-sonnet-4-6" || c.APIKey != "sk-from-env" || c.Listen != "0.0.0.0:1234" || c.idleTimeout != 2*time.Minute {
+		t.Errorf("env did not override file: %+v", c)
 	}
 }
 
 func TestBuildConfig_IgorListenBeatsEndpoint(t *testing.T) {
-	cfg := atuinConfig{}
-	cfg.AI.Endpoint = "http://127.0.0.1:8790"
-	cfg.AI.Igor.Listen = "127.0.0.1:9001"
-	c, err := buildConfig(cfg, mapEnv{})
+	file := fileSettings{endpoint: "http://127.0.0.1:8790"}
+	file.igor.Listen = "127.0.0.1:9001"
+	c, err := buildConfig(file, mapEnv{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.Listen != "127.0.0.1:9001" {
-		t.Errorf("explicit igor.listen should beat endpoint-derived: %q", c.Listen)
-	}
-}
-
-func TestLoadAtuinConfig_MissingFileIsNotError(t *testing.T) {
-	t.Setenv("IGOR_ATUIN_CONFIG", filepath.Join(t.TempDir(), "does-not-exist.toml"))
-	cfg, err := loadAtuinConfig()
-	if err != nil {
-		t.Fatalf("missing file should not error: %v", err)
-	}
-	if cfg.AI.Igor.Backend != "" {
-		t.Errorf("expected empty config, got %+v", cfg)
-	}
-}
-
-func TestLoadConfig_EndToEndFromFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.toml")
-	if err := os.WriteFile(path, []byte(sampleAtuinConfig), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("IGOR_ATUIN_CONFIG", path)
-	// Clear IGOR_* so the file is the only source.
-	for _, k := range []string{"IGOR_BACKEND", "IGOR_MODEL", "IGOR_API_KEY", "IGOR_LISTEN", "IGOR_BASE_URL", "IGOR_MAX_TOKENS"} {
-		t.Setenv(k, "")
-	}
-
-	c, err := LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.Wire != wireAnthropic || c.Model != "claude-opus-4-8" || c.APIKey != "sk-from-file" {
-		t.Errorf("LoadConfig did not read the file: %+v", c)
-	}
-	if c.Listen != "127.0.0.1:8790" {
-		t.Errorf("listen = %q", c.Listen)
+		t.Errorf("Listen = %q, want explicit 127.0.0.1:9001", c.Listen)
 	}
 }
 
@@ -180,9 +297,7 @@ func TestBuildConfig_EnvBackendDropsFileBackendSettings(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			file := atuinConfig{}
-			file.AI.Igor = tt.file
-			c, err := buildConfig(file, tt.env)
+			c, err := buildConfig(fileSettings{igor: tt.file}, tt.env)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -211,8 +326,7 @@ func TestBuildConfig_IdleTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			file := atuinConfig{}
-			file.AI.Igor.IdleTimeout = tt.file
+			file := fileSettings{igor: igorSection{IdleTimeout: tt.file}}
 			c, err := buildConfig(file, mapEnv{"IGOR_IDLE_TIMEOUT": tt.env})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("buildConfig(idle_timeout %q, IGOR_IDLE_TIMEOUT %q) error = %v, want error %v", tt.file, tt.env, err, tt.wantErr)
@@ -224,7 +338,22 @@ func TestBuildConfig_IdleTimeout(t *testing.T) {
 	}
 }
 
-func decodeTOML(t *testing.T, s string, v any) error {
-	t.Helper()
-	return toml.Unmarshal([]byte(s), v)
+func TestLoadConfig_EndToEndFromFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ai.toml")
+	writeFile(t, path, sampleAITOML)
+	t.Setenv("IGOR_ATUIN_CONFIG", path)
+	for _, k := range []string{"IGOR_BACKEND", "IGOR_MODEL", "IGOR_API_KEY", "IGOR_LISTEN", "IGOR_BASE_URL", "IGOR_MAX_TOKENS", "IGOR_IDLE_TIMEOUT"} {
+		t.Setenv(k, "")
+	}
+
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Wire != wireAnthropic || c.Model != "claude-opus-4-8" || c.APIKey != "sk-from-file" {
+		t.Errorf("LoadConfig did not read the file: %+v", c)
+	}
+	if c.Listen != "127.0.0.1:8790" || c.ConfigFile != path {
+		t.Errorf("LoadConfig() Listen, ConfigFile = %q, %q, want 127.0.0.1:8790, %q", c.Listen, c.ConfigFile, path)
+	}
 }
