@@ -101,6 +101,7 @@ type igorSection struct {
 	IncomingToken    string `toml:"incoming_token"`
 	AnthropicVersion string `toml:"anthropic_version"`
 	Debug            *bool  `toml:"debug"`
+	IdleTimeout      string `toml:"idle_timeout"`
 }
 
 // LoadConfig builds a Config by merging, in increasing order of precedence:
@@ -130,7 +131,12 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 	ig := file.AI.Igor
 
 	// (1) backend: env > file > default.
-	backend := strings.ToLower(firstNonEmpty(e.get("IGOR_BACKEND"), ig.Backend, "ollama"))
+	fileBackend := strings.ToLower(firstNonEmpty(ig.Backend, "ollama"))
+	backend := strings.ToLower(firstNonEmpty(e.get("IGOR_BACKEND"), fileBackend))
+	if backend != fileBackend {
+		// These belong to the file's backend, not the one the env selected.
+		ig.Model, ig.BaseURL, ig.APIKey = "", "", ""
+	}
 
 	c := &Config{
 		MaxTokens:        defaultMaxTokens,
@@ -189,6 +195,13 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 		}
 		c.MaxTokens = *ig.MaxTokens
 	}
+	if ig.IdleTimeout != "" {
+		d, err := parseIdleTimeout(ig.IdleTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("invalid [ai.igor] idle_timeout: %w", err)
+		}
+		c.idleTimeout = d
+	}
 
 	// (3) environment overrides (highest precedence).
 	c.BaseURL = firstNonEmpty(e.get("IGOR_BASE_URL"), c.BaseURL)
@@ -210,6 +223,13 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 		}
 		c.MaxTokens = n
 	}
+	if v := e.get("IGOR_IDLE_TIMEOUT"); v != "" {
+		d, err := parseIdleTimeout(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid IGOR_IDLE_TIMEOUT: %w", err)
+		}
+		c.idleTimeout = d
+	}
 
 	// API key resolution: env IGOR_API_KEY > file api_key > provider-specific env.
 	c.APIKey = firstNonEmpty(e.get("IGOR_API_KEY"), c.APIKey)
@@ -229,6 +249,17 @@ func buildConfig(file atuinConfig, e env) (*Config, error) {
 	}
 
 	return c, nil
+}
+
+func parseIdleTimeout(s string) (time.Duration, error) {
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%q must be positive", s)
+	}
+	return d, nil
 }
 
 // loadAtuinConfig locates and parses Atuin's config.toml. A missing file is not

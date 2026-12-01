@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -132,6 +133,94 @@ func TestLoadConfig_EndToEndFromFile(t *testing.T) {
 	}
 	if c.Listen != "127.0.0.1:8790" {
 		t.Errorf("listen = %q", c.Listen)
+	}
+}
+
+func TestBuildConfig_EnvBackendDropsFileBackendSettings(t *testing.T) {
+	tests := []struct {
+		name      string
+		file      igorSection
+		env       mapEnv
+		wantBase  string
+		wantModel string
+		wantKey   string
+	}{
+		{
+			name:      "ollama file, anthropic env",
+			file:      igorSection{Backend: "ollama", BaseURL: "http://gpu-box:11434", Model: "qwen3"},
+			env:       mapEnv{"IGOR_BACKEND": "anthropic", "ANTHROPIC_API_KEY": "sk-ant"},
+			wantBase:  anthropicAPI,
+			wantModel: defaultClaudeMdl,
+			wantKey:   "sk-ant",
+		},
+		{
+			name:      "openai file key not sent to anthropic",
+			file:      igorSection{Backend: "openai", APIKey: "sk-openai"},
+			env:       mapEnv{"IGOR_BACKEND": "anthropic", "ANTHROPIC_API_KEY": "sk-ant"},
+			wantBase:  anthropicAPI,
+			wantModel: defaultClaudeMdl,
+			wantKey:   "sk-ant",
+		},
+		{
+			name:      "same backend in other case keeps file settings",
+			file:      igorSection{Backend: "Anthropic", Model: "claude-opus-4-8", APIKey: "sk-file"},
+			env:       mapEnv{"IGOR_BACKEND": "anthropic"},
+			wantBase:  anthropicAPI,
+			wantModel: "claude-opus-4-8",
+			wantKey:   "sk-file",
+		},
+		{
+			name:      "file without backend is ollama",
+			file:      igorSection{BaseURL: "http://gpu-box:11434", Model: "qwen3", APIKey: "sk-file"},
+			env:       mapEnv{"IGOR_BACKEND": "anthropic", "ANTHROPIC_API_KEY": "sk-ant"},
+			wantBase:  anthropicAPI,
+			wantModel: defaultClaudeMdl,
+			wantKey:   "sk-ant",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file := atuinConfig{}
+			file.AI.Igor = tt.file
+			c, err := buildConfig(file, tt.env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.BaseURL != tt.wantBase || c.Model != tt.wantModel || c.APIKey != tt.wantKey {
+				t.Errorf("buildConfig() base, model, key = %q, %q, %q, want %q, %q, %q",
+					c.BaseURL, c.Model, c.APIKey, tt.wantBase, tt.wantModel, tt.wantKey)
+			}
+		})
+	}
+}
+
+func TestBuildConfig_IdleTimeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		file    string
+		env     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "unset", want: 0},
+		{name: "file", file: "90s", want: 90 * time.Second},
+		{name: "env beats file", file: "90s", env: "3m", want: 3 * time.Minute},
+		{name: "file not a duration", file: "90", wantErr: true},
+		{name: "env zero", env: "0s", wantErr: true},
+		{name: "env negative", env: "-1s", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file := atuinConfig{}
+			file.AI.Igor.IdleTimeout = tt.file
+			c, err := buildConfig(file, mapEnv{"IGOR_IDLE_TIMEOUT": tt.env})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("buildConfig(idle_timeout %q, IGOR_IDLE_TIMEOUT %q) error = %v, want error %v", tt.file, tt.env, err, tt.wantErr)
+			}
+			if err == nil && c.idleTimeout != tt.want {
+				t.Errorf("buildConfig(idle_timeout %q, IGOR_IDLE_TIMEOUT %q).idleTimeout = %v, want %v", tt.file, tt.env, c.idleTimeout, tt.want)
+			}
+		})
 	}
 }
 
