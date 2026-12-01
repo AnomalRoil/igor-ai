@@ -75,9 +75,9 @@ func TestAnthropicToOpenAIMessages_RepairedDanglingToolCall(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// user, assistant(tool_call), synthetic tool, user, user
-	if len(out) != 5 {
-		t.Fatalf("want 5 messages (incl. synthetic tool), got %d: %+v", len(out), out)
+	// user, assistant(tool_call), synthetic tool, merged user
+	if len(out) != 4 {
+		t.Fatalf("want 4 messages (incl. synthetic tool), got %d: %+v", len(out), out)
 	}
 	if out[1].Role != "assistant" || len(out[1].ToolCalls) != 1 {
 		t.Fatalf("assistant tool_call missing: %+v", out[1])
@@ -86,8 +86,8 @@ func TestAnthropicToOpenAIMessages_RepairedDanglingToolCall(t *testing.T) {
 	if tool.Role != "tool" || tool.ToolCallID != "call_x" || tool.Content != interruptedToolResult {
 		t.Fatalf("expected synthetic tool result for call_x, got %+v", tool)
 	}
-	if out[3].Role != "user" || out[3].Content != "[Note: new invocation]" || out[4].Role != "user" {
-		t.Errorf("user messages should follow the repaired tool result: %+v", out[3:])
+	if want := "[Note: new invocation]\n\nhow to pull a branch I created?"; out[3].Role != "user" || out[3].Content != want {
+		t.Errorf("user message = %+v, want content %q", out[3], want)
 	}
 }
 
@@ -309,7 +309,7 @@ func TestRepairToolPairing_SuggestCommand(t *testing.T) {
 	if err := json.Unmarshal(out[2], &head); err != nil {
 		t.Fatal(err)
 	}
-	blocks := contentBlocks(head)
+	blocks, _ := blockArray(head.Content)
 	if len(blocks) != 2 {
 		t.Fatalf("want [tool_result text], got %s", out[2])
 	}

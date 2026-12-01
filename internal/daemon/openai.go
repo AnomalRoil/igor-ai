@@ -140,18 +140,24 @@ func anthropicToOpenAIMessages(system string, msgs []json.RawMessage) ([]openAIM
 			return nil, fmt.Errorf("bad message: %w", err)
 		}
 
-		// Plain string content.
+		content := head.Content
+		if isNull(content) {
+			content = json.RawMessage(`""`)
+		}
+
 		var asString string
-		if json.Unmarshal(head.Content, &asString) == nil {
+		if json.Unmarshal(content, &asString) == nil {
+			if head.Role == "assistant" && isBlank(asString) {
+				continue
+			}
 			out = append(out, openAIMessage{Role: head.Role, Content: asString})
 			continue
 		}
 
-		// Block array content.
 		var blocks []anthropicBlock
-		if err := json.Unmarshal(head.Content, &blocks); err != nil {
+		if err := json.Unmarshal(content, &blocks); err != nil {
 			// Unknown content shape — pass it through as-is to avoid data loss.
-			out = append(out, openAIMessage{Role: head.Role, Content: string(head.Content)})
+			out = append(out, openAIMessage{Role: head.Role, Content: string(content)})
 			continue
 		}
 
@@ -162,7 +168,7 @@ func anthropicToOpenAIMessages(system string, msgs []json.RawMessage) ([]openAIM
 			for _, b := range blocks {
 				switch b.Type {
 				case "text":
-					if b.Text != "" {
+					if !isBlank(b.Text) {
 						textParts = append(textParts, b.Text)
 					}
 				case "tool_use":
@@ -172,15 +178,19 @@ func anthropicToOpenAIMessages(system string, msgs []json.RawMessage) ([]openAIM
 					toolCalls = append(toolCalls, tc)
 				}
 			}
-			m := openAIMessage{Role: "assistant"}
+			if len(textParts) == 0 && len(toolCalls) == 0 {
+				continue
+			}
+			m := openAIMessage{Role: "assistant", ToolCalls: toolCalls}
 			if len(textParts) > 0 {
 				m.Content = strings.Join(textParts, "")
 			}
-			m.ToolCalls = toolCalls
 			out = append(out, m)
 		case "user":
 			// A user turn carrying tool_result blocks becomes one OpenAI "tool"
 			// message per result. Any plain text blocks become a user message.
+			// The text blocks come from separate prompts merged by history
+			// repair, so they are kept apart.
 			var textParts []string
 			for _, b := range blocks {
 				switch b.Type {
@@ -191,16 +201,16 @@ func anthropicToOpenAIMessages(system string, msgs []json.RawMessage) ([]openAIM
 						Content:    toolResultContent(b),
 					})
 				case "text":
-					if b.Text != "" {
+					if !isBlank(b.Text) {
 						textParts = append(textParts, b.Text)
 					}
 				}
 			}
 			if len(textParts) > 0 {
-				out = append(out, openAIMessage{Role: "user", Content: strings.Join(textParts, "")})
+				out = append(out, openAIMessage{Role: "user", Content: strings.Join(textParts, "\n\n")})
 			}
 		default:
-			out = append(out, openAIMessage{Role: head.Role, Content: string(head.Content)})
+			out = append(out, openAIMessage{Role: head.Role, Content: string(content)})
 		}
 	}
 
