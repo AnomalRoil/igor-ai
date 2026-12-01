@@ -309,6 +309,100 @@ func TestBuildConfig_EnvBackendDropsFileBackendSettings(t *testing.T) {
 	}
 }
 
+func TestBuildConfig_Endpoint(t *testing.T) {
+	tests := []struct {
+		name       string
+		endpoint   string
+		env        mapEnv
+		wantListen string
+		wantErr    string
+	}{
+		{name: "http", endpoint: "http://localhost:8790", wantListen: "localhost:8790"},
+		{name: "https", endpoint: "https://localhost:8790", wantErr: "plain HTTP"},
+		{name: "https with listen", endpoint: "https://localhost:8790", env: mapEnv{"IGOR_LISTEN": "127.0.0.1:8790"}, wantListen: "127.0.0.1:8790"},
+		{name: "remote host needs token", endpoint: "http://example.com", wantErr: "incoming_token"},
+		{name: "remote host with token", endpoint: "http://example.com", env: mapEnv{"IGOR_INCOMING_TOKEN": "t"}, wantListen: "example.com:80"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := tt.env
+			if e == nil {
+				e = mapEnv{}
+			}
+			c, err := buildConfig(fileSettings{endpoint: tt.endpoint}, e)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("buildConfig(endpoint %q) error = %v, want containing %q", tt.endpoint, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Listen != tt.wantListen {
+				t.Errorf("buildConfig(endpoint %q).Listen = %q, want %q", tt.endpoint, c.Listen, tt.wantListen)
+			}
+		})
+	}
+}
+
+func TestBuildConfig_NonLoopbackListenNeedsToken(t *testing.T) {
+	tests := []struct {
+		listen  string
+		wantErr bool
+	}{
+		{"127.0.0.1:8788", false},
+		{"127.1.2.3:8788", false},
+		{"[::1]:8788", false},
+		{"localhost:8788", false},
+		{"LocalHost:8788", false},
+		{"0.0.0.0:8788", true},
+		{"[::]:8788", true},
+		{":8788", true},
+		{"192.168.1.5:8788", true},
+		{"example.com:8788", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.listen, func(t *testing.T) {
+			_, err := buildConfig(fileSettings{}, mapEnv{"IGOR_LISTEN": tt.listen})
+			if (err != nil) != tt.wantErr {
+				t.Errorf("buildConfig(IGOR_LISTEN=%q) error = %v, want error %v", tt.listen, err, tt.wantErr)
+			}
+			if tt.wantErr {
+				if _, err := buildConfig(fileSettings{}, mapEnv{"IGOR_LISTEN": tt.listen, "IGOR_INCOMING_TOKEN": "t"}); err != nil {
+					t.Errorf("buildConfig(IGOR_LISTEN=%q with token) error = %v, want nil", tt.listen, err)
+				}
+			}
+		})
+	}
+}
+
+func TestIsLoopbackListen(t *testing.T) {
+	tests := []struct {
+		listen  string
+		want    bool
+		wantErr bool
+	}{
+		{listen: "127.0.0.1:8788", want: true},
+		{listen: "[::1]:8788", want: true},
+		{listen: "localhost:8788", want: true},
+		{listen: ":8788", want: false},
+		{listen: "no-port", wantErr: true},
+		{listen: "", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.listen, func(t *testing.T) {
+			got, err := isLoopbackListen(tt.listen)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("isLoopbackListen(%q) error = %v, want error %v", tt.listen, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("isLoopbackListen(%q) = %v, want %v", tt.listen, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestBuildConfig_IdleTimeout(t *testing.T) {
 	tests := []struct {
 		name    string

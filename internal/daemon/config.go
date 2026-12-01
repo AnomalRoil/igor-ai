@@ -240,7 +240,21 @@ func buildConfig(file fileSettings, e env) (*Config, error) {
 
 	// Listen: explicit env or file value, else derived from the endpoint the
 	// client posts to, so the two can't drift.
-	c.Listen = firstNonEmpty(e.get("IGOR_LISTEN"), ig.Listen, hostPortFromEndpoint(file.endpoint), defaultListen)
+	c.Listen = firstNonEmpty(e.get("IGOR_LISTEN"), ig.Listen)
+	if c.Listen == "" {
+		hp, err := hostPortFromEndpoint(file.endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("endpoint in %s: %w", file.path, err)
+		}
+		c.Listen = firstNonEmpty(hp, defaultListen)
+	}
+	loopback, err := isLoopbackListen(c.Listen)
+	if err != nil {
+		return nil, err
+	}
+	if !loopback && c.IncomingToken == "" {
+		return nil, fmt.Errorf("listen address %q is not loopback: set incoming_token (or IGOR_INCOMING_TOKEN) so other hosts must authenticate", c.Listen)
+	}
 
 	// API key resolution: env IGOR_API_KEY > file api_key > provider-specific env.
 	c.APIKey = firstNonEmpty(e.get("IGOR_API_KEY"), c.APIKey)
@@ -271,6 +285,20 @@ func parseIdleTimeout(s string) (time.Duration, error) {
 		return 0, fmt.Errorf("%q must be positive", s)
 	}
 	return d, nil
+}
+
+// isLoopbackListen reports whether listen binds only loopback. An empty host
+// (":8788") binds every interface.
+func isLoopbackListen(listen string) (bool, error) {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return false, fmt.Errorf("invalid listen address %q: %w", listen, err)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true, nil
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback(), nil
 }
 
 // loadClientFile reads the first config file found: $IGOR_ATUIN_CONFIG, else
@@ -406,26 +434,26 @@ func ollamaBase(e env) string {
 	return strings.TrimRight(u.String(), "/")
 }
 
-// hostPortFromEndpoint extracts a bind address (host:port) from a URL like
-// "http://127.0.0.1:8788", using the scheme's default port when the URL has
-// none, as the client does. Returns "" if it can't be parsed into a host.
-func hostPortFromEndpoint(endpoint string) string {
+// hostPortFromEndpoint extracts a bind address (host:port) from the client's
+// endpoint, e.g. "http://127.0.0.1:8788", defaulting the port to 80 as the
+// client does. An empty endpoint yields "". igor serves plain HTTP, so any
+// other scheme is an error.
+func hostPortFromEndpoint(endpoint string) (string, error) {
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
-		return ""
+		return "", nil
 	}
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" {
-		return ""
+	if err != nil {
+		return "", fmt.Errorf("parsing %q: %w", endpoint, err)
 	}
-	port := u.Port()
-	if port == "" {
-		port = "80"
-		if u.Scheme == "https" {
-			port = "443"
-		}
+	if u.Scheme != "http" {
+		return "", fmt.Errorf("%q: igor serves plain HTTP, so use an http:// endpoint or set listen", endpoint)
 	}
-	return net.JoinHostPort(u.Hostname(), port)
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("%q has no host", endpoint)
+	}
+	return net.JoinHostPort(u.Hostname(), firstNonEmpty(u.Port(), "80")), nil
 }
 
 func firstNonEmpty(vals ...string) string {

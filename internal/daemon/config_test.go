@@ -209,18 +209,27 @@ func TestResolveModel(t *testing.T) {
 }
 
 func TestHostPortFromEndpoint(t *testing.T) {
-	cases := map[string]string{
-		"http://127.0.0.1:8788":  "127.0.0.1:8788",
-		"https://localhost:9000": "localhost:9000",
-		"http://example.com":     "example.com:80",
-		"https://example.com/":   "example.com:443",
-		"http://[::1]:8788":      "[::1]:8788",
-		"":                       "",
-		"not a url":              "",
+	tests := []struct {
+		name, endpoint, want string
+		wantErr              bool
+	}{
+		{name: "empty", endpoint: "", want: ""},
+		{name: "loopback with port", endpoint: "http://127.0.0.1:8788", want: "127.0.0.1:8788"},
+		{name: "default port", endpoint: "http://example.com", want: "example.com:80"},
+		{name: "IPv6", endpoint: "http://[::1]:8788", want: "[::1]:8788"},
+		{name: "https", endpoint: "https://localhost:9000", wantErr: true},
+		{name: "no scheme", endpoint: "not a url", wantErr: true},
+		{name: "no host", endpoint: "http:///path", wantErr: true},
 	}
-	for in, want := range cases {
-		if got := hostPortFromEndpoint(in); got != want {
-			t.Errorf("hostPortFromEndpoint(%q) = %q, want %q", in, got, want)
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := hostPortFromEndpoint(tt.endpoint)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("hostPortFromEndpoint(%q) error = %v, want error %v", tt.endpoint, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("hostPortFromEndpoint(%q) = %q, want %q", tt.endpoint, got, tt.want)
+			}
+		})
 	}
 }
