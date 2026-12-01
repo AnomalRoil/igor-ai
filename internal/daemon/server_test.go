@@ -1,10 +1,13 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -64,6 +67,7 @@ func postChat(t *testing.T, srv *Server, body string) []recordedFrame {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/api/cli/chat", strings.NewReader(body))
 	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -255,6 +259,7 @@ func TestHandleChat_IncomingTokenEnforced(t *testing.T) {
 
 	// missing token -> 401
 	req := httptest.NewRequest(http.MethodPost, "/api/cli/chat", strings.NewReader(atuinRequestBody))
+	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
@@ -263,6 +268,7 @@ func TestHandleChat_IncomingTokenEnforced(t *testing.T) {
 
 	// correct token -> 200
 	req = httptest.NewRequest(http.MethodPost, "/api/cli/chat", strings.NewReader(atuinRequestBody))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer secret")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
@@ -327,5 +333,271 @@ func TestEndToEnd_OpenAIParallelToolCallsGated(t *testing.T) {
 		if sent != want || (sent && v != false) {
 			t.Errorf("%s: parallel_tool_calls sent=%v value=%v, want sent=%v", model, sent, v, want)
 		}
+	}
+}
+
+func TestGuard(t *testing.T) {
+	tests := []struct {
+		name   string
+		listen string
+		host   string
+		origin string
+		want   int
+	}{
+		{name: "localhost with port", listen: "127.0.0.1:8788", host: "localhost:8788", want: http.StatusOK},
+		{name: "localhost uppercase", listen: "127.0.0.1:8788", host: "LOCALHOST", want: http.StatusOK},
+		{name: "ipv4 loopback", listen: "127.0.0.1:8788", host: "127.0.0.1", want: http.StatusOK},
+		{name: "other ipv4 loopback", listen: "localhost:8788", host: "127.1.2.3:9", want: http.StatusOK},
+		{name: "ipv6 loopback with port", listen: "[::1]:8788", host: "[::1]:8788", want: http.StatusOK},
+		{name: "bare ipv6 loopback", listen: "127.0.0.1:8788", host: "[::1]", want: http.StatusOK},
+		{name: "rebound name", listen: "127.0.0.1:8788", host: "evil.example:8788", want: http.StatusForbidden},
+		{name: "loopback-prefixed name", listen: "127.0.0.1:8788", host: "127.0.0.1.evil.example", want: http.StatusForbidden},
+		{name: "localhost-prefixed name", listen: "127.0.0.1:8788", host: "localhost.evil.example", want: http.StatusForbidden},
+		{name: "empty host", listen: "127.0.0.1:8788", host: "", want: http.StatusForbidden},
+		{name: "any host on all interfaces", listen: ":8788", host: "box.lan:8788", want: http.StatusOK},
+		{name: "any host on a public address", listen: "10.0.0.2:8788", host: "box.lan", want: http.StatusOK},
+		{name: "origin on loopback", listen: "127.0.0.1:8788", host: "localhost", origin: "http://localhost", want: http.StatusForbidden},
+		{name: "empty origin", listen: ":8788", host: "box.lan", origin: "", want: http.StatusForbidden},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewServer(&Config{Listen: tc.listen, Wire: wireOpenAI, Model: "m"})
+			for _, path := range []string{"/healthz", "/api/cli/models", "/api/cli/chat"} {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.Host = tc.host
+				if tc.origin != "" || tc.name == "empty origin" {
+					req.Header["Origin"] = []string{tc.origin}
+				}
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, req)
+				got := rec.Code
+				if path == "/api/cli/chat" && got == http.StatusMethodNotAllowed {
+					got = http.StatusOK // Past the guard.
+				}
+				if got != tc.want {
+					t.Errorf("GET %s Host=%q Origin=%q = %d, want %d", path, tc.host, tc.origin, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestAuthorized(t *testing.T) {
+	tests := []struct {
+		name   string
+		header string
+		want   bool
+	}{
+		{name: "bearer", header: "Bearer secret", want: true},
+		{name: "lowercase scheme", header: "bearer secret", want: true},
+		{name: "uppercase scheme", header: "BEARER secret", want: true},
+		{name: "missing", header: "", want: false},
+		{name: "bare token", header: "secret", want: false},
+		{name: "other scheme", header: "Basic secret", want: false},
+		{name: "wrong token", header: "Bearer secreT", want: false},
+		{name: "token prefix", header: "Bearer secre", want: false},
+		{name: "scheme only", header: "Bearer", want: false},
+	}
+	srv := NewServer(&Config{IncomingToken: "secret"})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			if tc.header != "" {
+				req.Header.Set("Authorization", tc.header)
+			}
+			if got := srv.authorized(req); got != tc.want {
+				t.Errorf("authorized(%q) = %v, want %v", tc.header, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandleChat_RequestChecks(t *testing.T) {
+	// A valid JSON prefix, so the decoder reads up to the limit.
+	tooLarge := `{"session_id":"` + strings.Repeat("a", maxRequestBody) + `"}`
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		want        int
+	}{
+		{name: "json", contentType: "application/json", body: atuinRequestBody, want: http.StatusOK},
+		{name: "json with charset", contentType: "application/json; charset=utf-8", body: atuinRequestBody, want: http.StatusOK},
+		{name: "missing content type", contentType: "", body: atuinRequestBody, want: http.StatusUnsupportedMediaType},
+		{name: "form", contentType: "application/x-www-form-urlencoded", body: atuinRequestBody, want: http.StatusUnsupportedMediaType},
+		{name: "text", contentType: "text/plain", body: atuinRequestBody, want: http.StatusUnsupportedMediaType},
+		{name: "too large", contentType: "application/json", body: tooLarge, want: http.StatusRequestEntityTooLarge},
+		{name: "malformed", contentType: "application/json", body: "{", want: http.StatusBadRequest},
+	}
+	up := newMockUpstream(t, "event: message_stop\ndata: {}\n\n")
+	srv := NewServer(&Config{Wire: wireAnthropic, BaseURL: up.server.URL, Model: "m", MaxTokens: 16, AnthropicVersion: anthropicVersion})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/cli/chat", strings.NewReader(tc.body))
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Errorf("POST Content-Type=%q = %d, want %d", tc.contentType, rec.Code, tc.want)
+			}
+		})
+	}
+}
+
+// clientModelList mirrors ModelList and ModelInfo in the atuin-ai client's
+// models.rs, where every field is required.
+type clientModelList struct {
+	Default *string `json:"default"`
+	Models  *[]struct {
+		Alias       *string `json:"alias"`
+		Name        *string `json:"name"`
+		Description *string `json:"description"`
+	} `json:"models"`
+}
+
+func TestHandleModels(t *testing.T) {
+	srv := NewServer(&Config{Wire: wireOpenAI, Model: "llama3.1", backend: "ollama", IncomingToken: "secret"})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/cli/models", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/cli/models = %d, want %d", rec.Code, http.StatusOK)
+	}
+	var got clientModelList
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decoding %s: %v", rec.Body, err)
+	}
+	if got.Default == nil || *got.Default != "llama3.1" {
+		t.Errorf("default = %v, want llama3.1", got.Default)
+	}
+	if got.Models == nil || len(*got.Models) != 1 {
+		t.Fatalf("models = %s, want one model", rec.Body)
+	}
+	m := (*got.Models)[0]
+	if m.Alias == nil || *m.Alias != "llama3.1" || m.Name == nil || *m.Name != "llama3.1" || m.Description == nil || *m.Description != "ollama via igor" {
+		t.Errorf("model = %s, want alias and name llama3.1, description %q", rec.Body, "ollama via igor")
+	}
+}
+
+func TestHandleModels_Rejects(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+		auth   string
+		want   int
+	}{
+		{name: "post", method: http.MethodPost, auth: "Bearer secret", want: http.StatusMethodNotAllowed},
+		{name: "no token", method: http.MethodGet, want: http.StatusUnauthorized},
+		{name: "wrong token", method: http.MethodGet, auth: "Bearer nope", want: http.StatusUnauthorized},
+	}
+	srv := NewServer(&Config{Wire: wireOpenAI, Model: "m", IncomingToken: "secret"})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/api/cli/models", nil)
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Errorf("%s /api/cli/models = %d, want %d", tc.method, rec.Code, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandleChat_UpstreamRedirectRefused(t *testing.T) {
+	up := newMockUpstream(t, anthropicTextAndTool)
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, up.server.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirect.Close)
+	cfg := &Config{Wire: wireAnthropic, BaseURL: redirect.URL, Model: "m", MaxTokens: 16, AnthropicVersion: anthropicVersion}
+
+	frames := postChat(t, NewServer(cfg), atuinRequestBody)
+	errs := framesByEvent(frames, "error")
+	if len(errs) != 1 {
+		t.Fatalf("frames = %+v, want one error frame", frames)
+	}
+	if msg, _ := errs[0].Data["message"].(string); !strings.Contains(msg, "307") {
+		t.Errorf("error = %q, want the 307 status", msg)
+	}
+	if up.gotPath != "" {
+		t.Errorf("redirect followed to %q", up.gotPath)
+	}
+}
+
+func TestServe_ShutsDownOnCancel(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(&Config{Listen: ln.Addr().String(), Wire: wireOpenAI, Model: "m"})
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { errc <- srv.serve(ctx, ln) }()
+
+	resp, err := http.Get("http://" + ln.Addr().String() + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	var health map[string]any
+	err = json.NewDecoder(resp.Body).Decode(&health)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("decoding /healthz: %v", err)
+	}
+	if health["version"] == nil || health["status"] != "ok" {
+		t.Errorf("/healthz = %v, want status ok and a version", health)
+	}
+
+	cancel()
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Errorf("serve after cancel = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return after cancel")
+	}
+}
+
+func TestVersionOf(t *testing.T) {
+	rev := "0123456789abcdef0123"
+	tests := []struct {
+		name string
+		info debug.BuildInfo
+		want string
+	}{
+		{name: "empty", want: "(devel)"},
+		{name: "tagged", info: debug.BuildInfo{Main: debug.Module{Version: "v1.2.3"}}, want: "v1.2.3"},
+		{
+			name: "revision",
+			info: debug.BuildInfo{Main: debug.Module{Version: "(devel)"}, Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: rev}}},
+			want: "(devel) (rev 0123456789ab)",
+		},
+		{
+			name: "dirty",
+			info: debug.BuildInfo{Main: debug.Module{Version: "v1.2.3"}, Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: rev}, {Key: "vcs.modified", Value: "true"},
+			}},
+			want: "v1.2.3 (rev 0123456789ab-dirty)",
+		},
+		{
+			name: "short revision",
+			info: debug.BuildInfo{Main: debug.Module{Version: "v1.2.3"}, Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "abc"}}},
+			want: "v1.2.3 (rev abc)",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := versionOf(&tc.info); got != tc.want {
+				t.Errorf("versionOf(%+v) = %q, want %q", tc.info, got, tc.want)
+			}
+		})
 	}
 }
