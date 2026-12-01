@@ -39,7 +39,11 @@ func newProvider(c *Config) provider {
 	}
 }
 
-var httpClient = &http.Client{}
+// httpClient refuses redirects so a misconfigured base URL surfaces as an
+// upstream error instead of silently sending the request elsewhere.
+var httpClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 // defaultIdleTimeout bounds how long the upstream may send nothing, headers
 // included. Atuin has no timeout of its own, so a stalled upstream would spin
