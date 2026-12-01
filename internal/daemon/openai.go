@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -219,6 +220,8 @@ func anthropicToOpenAIMessages(system string, msgs []json.RawMessage) ([]openAIM
 
 // --- stream translation --------------------------------------------------
 
+var errContentFilter = errors.New("the upstream content filter stopped the answer")
+
 // parseOpenAIStream translates an OpenAI chat-completions SSE stream into Atuin
 // frames. Structured tool calls are accumulated and emitted when the stream
 // ends. Text normally streams as it arrives, but an answer that starts like
@@ -311,10 +314,21 @@ func parseOpenAIStream(r io.Reader, fw *frameWriter, toolNames map[string]bool) 
 		return ferr
 	}
 	switch {
-	case finishReason == "length" && (len(calls) > 0 || strings.TrimSpace(held) != ""):
+	case finishReason == "content_filter":
+		return errContentFilter
+	case finishReason == "length" && (len(calls) > 0 || !isBlank(held)):
+		if !isBlank(held) {
+			// Truncated JSON is no call; show what the model wrote.
+			if err := fw.text(held); err != nil {
+				return err
+			}
+		}
 		return errTruncated
 	case !sawDone && finishReason == "":
 		return errUnterminated
+	}
+	if finishReason == "length" {
+		return fw.text(truncatedNotice)
 	}
 
 	if strings.TrimSpace(held) != "" {
