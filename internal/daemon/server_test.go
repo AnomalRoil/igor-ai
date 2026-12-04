@@ -1,9 +1,11 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -563,6 +565,39 @@ func TestServe_ShutsDownOnCancel(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not return after cancel")
+	}
+}
+
+func TestServe_StartupLogNamesConfigFile(t *testing.T) {
+	tests := []struct {
+		name       string
+		configFile string
+		want       string
+	}{
+		{name: "ai.toml", configFile: "/home/u/.config/atuin/ai.toml", want: "config=/home/u/.config/atuin/ai.toml"},
+		{name: "no file", configFile: "", want: "config=none"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+			defer slog.SetDefault(prev)
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := NewServer(&Config{Listen: ln.Addr().String(), Wire: wireOpenAI, Model: "m", ConfigFile: tc.configFile})
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if err := srv.serve(ctx, ln); err != nil {
+				t.Fatalf("serve() = %v, want nil", err)
+			}
+			if got := buf.String(); !strings.Contains(got, tc.want) {
+				t.Errorf("startup log = %q, want it to contain %q", got, tc.want)
+			}
+		})
 	}
 }
 

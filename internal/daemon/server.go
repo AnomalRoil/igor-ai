@@ -78,7 +78,7 @@ func (s *Server) serve(ctx context.Context, ln net.Listener) error {
 	srv.RegisterOnShutdown(func() { cancelRequests(errShuttingDown) })
 	slog.Info("igor listening",
 		"addr", ln.Addr().String(), "wire", s.cfg.Wire, "model", s.cfg.Model,
-		"auth", s.cfg.IncomingToken != "")
+		"config", firstNonEmpty(s.cfg.ConfigFile, "none"), "auth", s.cfg.IncomingToken != "")
 
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
