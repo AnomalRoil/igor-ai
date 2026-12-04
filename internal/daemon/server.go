@@ -38,7 +38,9 @@ type Server struct {
 
 // NewServer builds a Server from config.
 func NewServer(cfg *Config) *Server {
-	return &Server{cfg: cfg, provider: newProvider(cfg), loopback: isLoopbackAddr(cfg.Listen), shutdownTimeout: shutdownTimeout}
+	// An invalid listen address fails in Run, before any request is served.
+	loopback, _ := isLoopbackListen(cfg.Listen)
+	return &Server{cfg: cfg, provider: newProvider(cfg), loopback: loopback, shutdownTimeout: shutdownTimeout}
 }
 
 // Handler returns the HTTP handler (useful for tests via httptest).
@@ -240,32 +242,6 @@ func (s *Server) authorized(r *http.Request) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(token)), []byte(s.cfg.IncomingToken)) == 1
-}
-
-// isLoopbackAddr reports whether a listen address binds only loopback. An
-// empty host (":8788") binds every interface.
-func isLoopbackAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	return err == nil && isLoopbackName(host)
-}
-
-// isLoopbackHost reports whether a Host header, with or without a port, names
-// a loopback IP literal or localhost.
-func isLoopbackHost(host string) bool {
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	} else {
-		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	}
-	return isLoopbackName(host)
-}
-
-func isLoopbackName(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 // sessionIDFor returns a stable session id to echo in the done frame. Atuin

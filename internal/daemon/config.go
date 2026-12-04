@@ -311,11 +311,26 @@ func isLoopbackListen(listen string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("invalid listen address %q: %w", listen, err)
 	}
+	return isLoopbackName(host), nil
+}
+
+// isLoopbackHost reports whether a Host header, with or without a port, names
+// a loopback IP literal or localhost.
+func isLoopbackHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else {
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
+	return isLoopbackName(host)
+}
+
+func isLoopbackName(host string) bool {
 	if strings.EqualFold(host, "localhost") {
-		return true, nil
+		return true
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback(), nil
+	return ip != nil && ip.IsLoopback()
 }
 
 // loadClientFile reads the first config file found: $IGOR_ATUIN_CONFIG, else
