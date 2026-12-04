@@ -112,24 +112,24 @@ model   = "hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0"
 
 If `ai.toml` holds an `api_key`, make it readable only by you (`chmod 600`).
 
-igor finds `ai.toml` the way the client does:
+igor reads `$IGOR_ATUIN_CONFIG` when that variable is set. Otherwise it finds `ai.toml` the way the client does:
 
 1. `$ATUIN_CONFIG_DIR/ai.toml`, when `ATUIN_CONFIG_DIR` is set
 2. `$ATUIN_HOME/ai.toml`, when `ATUIN_HOME` is an absolute path
 3. `~/.atuin/ai.toml`, when it exists
 4. `$XDG_CONFIG_HOME/atuin/ai.toml` when `XDG_CONFIG_HOME` is an absolute path, otherwise `~/.config/atuin/ai.toml`
 
-To read a different file, set `IGOR_ATUIN_CONFIG` to its path. A missing file is fine: igor runs on defaults and environment variables.
+A missing file is fine: igor runs on defaults and environment variables.
 
 ### Listen address
 
-igor binds the host and port of `endpoint`. To bind something else, set `listen` or `IGOR_LISTEN`. igor serves plain HTTP, so an `endpoint` with any scheme other than `http://` is an error unless `listen` is set.
+igor binds the host and port of `endpoint`, with port 80 when `endpoint` has none. Without an `endpoint`, igor binds `127.0.0.1:8788`. To bind something else, set `listen` or `IGOR_LISTEN`. igor serves plain HTTP, so an `endpoint` with any scheme other than `http://` is an error unless `listen` is set.
 
 ### Model selection
 
 The top-level `model` in `ai.toml`, the `ATUIN_AI__MODEL` variable, and the client's `/model` picker set the model per request. A per-request model overrides `[igor].model` and is passed upstream as is. `GET /api/cli/models` lists igor's configured model as the only choice.
 
-When `IGOR_BACKEND` selects a different backend than the file's `backend` (`ollama` when the file sets none), igor ignores the file's `model`, `base_url` and `api_key`, since they belong to the other backend.
+When `IGOR_BACKEND` selects a different backend than the file's `backend`, igor ignores the file's `model`, `base_url` and `api_key`, since they belong to the other backend. If the file sets no `backend`, igor keeps its `model` and `api_key` and ignores only its `base_url`, so another provider's key is never sent to that URL.
 
 ### Environment variables
 
@@ -194,7 +194,7 @@ igor never merges the two files: the first one found wins.
 
 ## Security
 
-igor accepts connections from the local machine only, unless you set `incoming_token`. If the listen address is not loopback (`127.0.0.0/8`, `::1`, `localhost`) and no token is set, igor refuses to start. An empty host, as in `:8788`, counts as non-loopback.
+igor accepts connections from the local machine only, unless you set `incoming_token`. If the listen address is not loopback (`127.0.0.0/8`, `::1`, `localhost`) and neither `incoming_token` nor `IGOR_INCOMING_TOKEN` is set, igor refuses to start. An empty host, as in `:8788`, counts as non-loopback.
 
 igor refuses browser requests, so a web page cannot drive it:
 
@@ -224,7 +224,12 @@ curl -s http://127.0.0.1:8788/healthz
 # {"model":"hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0","status":"ok","version":"v0.1.0","wire":"openai"}
 ```
 
-`GET /api/cli/models` returns the model list the client's `/model` picker shows.
+`GET /api/cli/models` returns the model list the client's `/model` picker shows: the configured model, described by its backend. Any other method gets 405.
+
+```sh
+curl -s http://127.0.0.1:8788/api/cli/models
+# {"default":"hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0","models":[{"alias":"hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0","name":"hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0","description":"ollama via igor"}]}
+```
 
 ## Debug igor
 
