@@ -316,18 +316,18 @@ func parseOpenAIStream(r io.Reader, fw *frameWriter, toolNames map[string]bool) 
 	switch {
 	case finishReason == "content_filter":
 		return errContentFilter
-	case finishReason == "length" && (len(calls) > 0 || !isBlank(held)):
+	case !sawDone && finishReason == "":
+		return errUnterminated
+	case finishReason == "length":
 		if !isBlank(held) {
 			// Truncated JSON is no call; show what the model wrote.
 			if err := fw.text(held); err != nil {
 				return err
 			}
 		}
-		return errTruncated
-	case !sawDone && finishReason == "":
-		return errUnterminated
-	}
-	if finishReason == "length" {
+		if len(calls) > 0 {
+			return errTruncated
+		}
 		return fw.text(truncatedNotice)
 	}
 

@@ -496,7 +496,7 @@ func TestParseAnthropicStream_StopReasons(t *testing.T) {
 		{"endTurn", anthropicStream("hi", false, "end_turn"), "hi", nil, 0},
 		{"toolUse", anthropicStream("hi", true, "tool_use"), "hi", nil, 1},
 		{"maxTokensText", anthropicStream("hi", false, "max_tokens"), "hi" + truncatedNotice, nil, 0},
-		{"contextWindowText", anthropicStream("hi", false, "model_context_window_exceeded"), "hi" + truncatedNotice, nil, 0},
+		{"contextWindowText", anthropicStream("hi", false, "model_context_window_exceeded"), "hi" + contextWindowNotice, nil, 0},
 		{"maxTokensCall", anthropicStream("hi", true, "max_tokens"), "hi", errTruncated, 0},
 		{"contextWindowCall", anthropicStream("hi", true, "model_context_window_exceeded"), "hi", errContextWindow, 0},
 		{"refusal", anthropicStream("I", false, "refusal"), "I", errRefused, 0},
@@ -538,7 +538,8 @@ func TestParseOpenAIStream_FinishReasons(t *testing.T) {
 		{"toolCalls", call + finish("tool_calls"), "", nil, 1},
 		{"lengthText", text("hi") + finish("length"), "hi" + truncatedNotice, nil, 0},
 		{"lengthCall", call + finish("length"), "", errTruncated, 0},
-		{"lengthHeldJSON", text(`{"name":"read_file","argu`) + finish("length"), `{"name":"read_file","argu`, errTruncated, 0},
+		{"lengthHeldJSON", text(`{"name":"read_file","argu`) + finish("length"), `{"name":"read_file","argu` + truncatedNotice, nil, 0},
+		{"lengthHeldJSONWithCall", text(`{"a":`) + call + finish("length"), `{"a":`, errTruncated, 0},
 		{"contentFilter", text("hi") + finish("content_filter"), "hi", errContentFilter, 0},
 		{"contentFilterCall", call + finish("content_filter"), "", errContentFilter, 0},
 		// Held text is not released: the filter stopped it for a reason.
