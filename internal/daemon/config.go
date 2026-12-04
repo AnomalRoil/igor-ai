@@ -65,6 +65,9 @@ type Config struct {
 
 	// idleTimeout overrides defaultIdleTimeout when non-zero.
 	idleTimeout time.Duration
+
+	// backend is the configured backend name, e.g. "ollama".
+	backend string
 }
 
 const (
@@ -167,6 +170,7 @@ func buildConfig(file fileSettings, e env) (*Config, error) {
 
 	c := &Config{
 		ConfigFile:       file.path,
+		backend:          backend,
 		MaxTokens:        defaultMaxTokens,
 		AnthropicVersion: anthropicVersion,
 	}
