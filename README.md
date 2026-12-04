@@ -179,7 +179,7 @@ See the [gateway model list](https://exe.dev/llm-gateway-models) for valid gatew
 
 ### Atuin v18.24 and earlier
 
-Atuin up to v18.24 has the AI client built in and reads `[ai]` from its `config.toml`. When igor finds no `ai.toml`, it reads `config.toml` instead: `$ATUIN_CONFIG_DIR/config.toml`, then `$XDG_CONFIG_HOME/atuin/config.toml`, then `~/.config/atuin/config.toml`. igor takes the listen address from `[ai].endpoint` and its settings from `[ai.igor]`, with the same keys as `[igor]`:
+Atuin up to v18.24 has the AI client built in and reads `[ai]` from its `config.toml`. When igor finds no `ai.toml`, it reads `config.toml` instead, from the first of these locations whose variable is set: `$ATUIN_CONFIG_DIR/config.toml`, `$XDG_CONFIG_HOME/atuin/config.toml`, or `~/.config/atuin/config.toml`. igor takes the listen address from `[ai].endpoint` and its settings from `[ai.igor]`, with the same keys as `[igor]`:
 
 ```toml
 [ai]
