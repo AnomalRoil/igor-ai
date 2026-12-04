@@ -391,14 +391,44 @@ func TestRepairToolPairing_Rewrites(t *testing.T) {
 			want: []string{callA, `{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":""}]}`, answerYes},
 		},
 		{
-			name: "blankFinalUserKept",
+			name: "blankFinalUserDropped",
 			in:   []string{userHi, answerYes, `{"role":"user","content":" "}`},
-			want: []string{userHi, answerYes, `{"role":"user","content":" "}`},
+			want: []string{userHi, answerYes},
+		},
+		{
+			name: "blankFinalUserAfterPromptDropped",
+			in:   []string{userHi, answerYes, userNext, `{"role":"user","content":[{"type":"text","text":""}]}`},
+			want: []string{userHi, answerYes, userNext},
 		},
 		{
 			name: "unknownContentShapeKept",
 			in:   []string{userHi, `{"role":"assistant","content":{"x":1}}`, userNext},
 			want: []string{userHi, `{"role":"assistant","content":{"x":1}}`, userNext},
+		},
+		{
+			name: "unknownUserShapeKept",
+			in:   []string{userHi, answerYes, `{"role":"user","content":{"x":1}}`},
+			want: []string{userHi, answerYes, `{"role":"user","content":{"x":1}}`},
+		},
+		{
+			name: "unknownUserShapeAfterCall",
+			in:   []string{callA, `{"role":"user","content":{"x":1}}`, userNext},
+			want: []string{callA, `{"content":[{"content":"[no result: tool call was not completed]","tool_use_id":"a","type":"tool_result"},{"text":"next","type":"text"}],"role":"user"}`, `{"role":"user","content":{"x":1}}`},
+		},
+		{
+			name: "unknownUserShapeOnlyAfterCall",
+			in:   []string{callA, `{"role":"user","content":{"x":1}}`},
+			want: []string{callA, `{"content":[{"content":"[no result: tool call was not completed]","tool_use_id":"a","type":"tool_result"}],"role":"user"}`, `{"role":"user","content":{"x":1}}`},
+		},
+		{
+			name: "unknownUserShapeBeforeResult",
+			in:   []string{callA, `{"role":"user","content":{"x":1}}`, resultA},
+			want: []string{callA, `{"content":[` + blockA + `],"role":"user"}`, `{"role":"user","content":{"x":1}}`},
+		},
+		{
+			name: "errorOrphanDetached",
+			in:   []string{callA, `{"role":"user","content":[` + blockA + `,{"type":"tool_result","tool_use_id":"gone","content":"boom","is_error":true}]}`},
+			want: []string{callA, `{"content":[` + blockA + `,{"text":"[tool result]\n[error] boom","type":"text"}],"role":"user"}`},
 		},
 		{
 			name: "textBeforeResultMoved",
@@ -446,18 +476,31 @@ func TestRepairToolPairing_Rewrites(t *testing.T) {
 // After repair, OpenAI tool messages directly follow the assistant tool_calls
 // message even when Atuin placed a prompt before the result.
 func TestAnthropicToOpenAIMessages_RepairedResultOrder(t *testing.T) {
-	out, err := anthropicToOpenAIMessages("", repairToolPairing([]json.RawMessage{
-		raw(callA), raw(`{"role":"user","content":"note"}`), raw(resultA),
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var roles []string
-	for _, m := range out {
-		roles = append(roles, m.Role)
-	}
-	if got, want := strings.Join(roles, ","), "assistant,tool,user"; got != want {
-		t.Errorf("roles = %s, want %s (%+v)", got, want, out)
+	for _, tc := range []struct {
+		name string
+		in   []string
+		want string
+	}{
+		{"promptBeforeResult", []string{callA, `{"role":"user","content":"note"}`, resultA}, "assistant,tool,user"},
+		{"unknownShapeAfterCall", []string{callA, `{"role":"user","content":{"x":1}}`}, "assistant,tool,user"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := make([]json.RawMessage, len(tc.in))
+			for i, s := range tc.in {
+				in[i] = raw(s)
+			}
+			out, err := anthropicToOpenAIMessages("", repairToolPairing(in))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var roles []string
+			for _, m := range out {
+				roles = append(roles, m.Role)
+			}
+			if got := strings.Join(roles, ","); got != tc.want {
+				t.Errorf("anthropicToOpenAIMessages(%s) roles = %s, want %s (%+v)", tc.in, got, tc.want, out)
+			}
+		})
 	}
 }
 

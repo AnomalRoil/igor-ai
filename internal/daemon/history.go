@@ -103,22 +103,16 @@ func repairToolPairing(msgs []json.RawMessage) []json.RawMessage {
 	return out
 }
 
-// dropBlankMessages applies dropBlankText to every user and assistant
-// message. A final user message is never dropped: the previous answer would
-// become a prefill.
+// dropBlankMessages applies dropBlankText to every user and assistant message.
 func dropBlankMessages(msgs []json.RawMessage) []json.RawMessage {
 	out := make([]json.RawMessage, 0, len(msgs))
-	for i, rm := range msgs {
+	for _, rm := range msgs {
 		role := roleOf(rm)
 		if role != "assistant" && role != "user" {
 			out = append(out, rm)
 			continue
 		}
-		cleaned := dropBlankText(rm)
-		if cleaned == nil && role == "user" && i == len(msgs)-1 {
-			cleaned = rm
-		}
-		if cleaned != nil {
+		if cleaned := dropBlankText(rm); cleaned != nil {
 			out = append(out, cleaned)
 		}
 	}
@@ -165,24 +159,26 @@ func mergeAssistantRun(run []json.RawMessage) (json.RawMessage, []toolUse) {
 // calls in open. A run that needs no repair is returned as-is. Otherwise it is
 // rebuilt as one message, as both wires require the results to come first:
 // the results in call order (synthetic ones for missing calls), then results
-// answering nothing else as text, then the remaining content.
+// answering nothing else as text, then the remaining content. Messages of an
+// unknown shape cannot be merged and follow the rebuilt message unchanged.
 func repairUserRun(run []json.RawMessage, open []toolUse) []json.RawMessage {
 	expected := make(map[string]bool, len(open))
 	for _, c := range open {
 		expected[c.id] = true
 	}
 	kept := map[string]json.RawMessage{}
-	var orphans, other []json.RawMessage
+	var orphans, other, opaque []json.RawMessage
 	repair := false
 	for _, rm := range run {
 		var head message
-		if json.Unmarshal(rm, &head) != nil {
-			return run
+		var blocks []json.RawMessage
+		ok := false
+		if json.Unmarshal(rm, &head) == nil {
+			blocks, ok = blockArray(head.Content)
 		}
-		blocks, ok := blockArray(head.Content)
 		if !ok {
-			// Unknown content shape: rebuilding would lose it.
-			return run
+			opaque = append(opaque, rm)
+			continue
 		}
 		for _, raw := range blocks {
 			var b anthropicBlock
@@ -194,7 +190,7 @@ func repairUserRun(run []json.RawMessage, open []toolUse) []json.RawMessage {
 			}
 			if expected[b.ToolUseID] && kept[b.ToolUseID] == nil {
 				kept[b.ToolUseID] = raw
-				repair = repair || len(other) > 0
+				repair = repair || len(other) > 0 || len(opaque) > 0
 				continue
 			}
 			orphans = append(orphans, textBlock("[tool result]\n"+toolResultContent(b)))
@@ -214,7 +210,10 @@ func repairUserRun(run []json.RawMessage, open []toolUse) []json.RawMessage {
 	}
 	blocks = append(blocks, orphans...)
 	blocks = append(blocks, other...)
-	return []json.RawMessage{rawJSON(map[string]any{"role": "user", "content": blocks})}
+	if len(blocks) == 0 {
+		return opaque
+	}
+	return append([]json.RawMessage{rawJSON(map[string]any{"role": "user", "content": blocks})}, opaque...)
 }
 
 // blockArray returns content as blocks, wrapping non-blank string content as a
