@@ -22,6 +22,9 @@ const (
 	shutdownTimeout   = 10 * time.Second
 )
 
+// errShuttingDown cancels in-flight requests when Run's context ends.
+var errShuttingDown = errors.New("igor is shutting down")
+
 // Server is the igor HTTP daemon.
 type Server struct {
 	cfg      *Config
@@ -29,11 +32,13 @@ type Server struct {
 	// loopback is set when igor listens on a loopback address; requests must
 	// then name a loopback Host, which defeats DNS rebinding.
 	loopback bool
+	// shutdownTimeout bounds the graceful shutdown; tests shorten it.
+	shutdownTimeout time.Duration
 }
 
 // NewServer builds a Server from config.
 func NewServer(cfg *Config) *Server {
-	return &Server{cfg: cfg, provider: newProvider(cfg), loopback: isLoopbackAddr(cfg.Listen)}
+	return &Server{cfg: cfg, provider: newProvider(cfg), loopback: isLoopbackAddr(cfg.Listen), shutdownTimeout: shutdownTimeout}
 }
 
 // Handler returns the HTTP handler (useful for tests via httptest).
@@ -46,7 +51,8 @@ func (s *Server) Handler() http.Handler {
 }
 
 // Run listens on cfg.Listen and serves until ctx is done, then shuts down
-// gracefully. It returns nil after a clean shutdown.
+// gracefully: open answer streams end with an error frame. It returns nil
+// after a clean shutdown.
 func (s *Server) Run(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.cfg.Listen)
 	if err != nil {
@@ -56,12 +62,18 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) serve(ctx context.Context, ln net.Listener) error {
+	// Shutdown does not cancel request contexts, so streams would otherwise
+	// run until the grace period ends.
+	base, cancelRequests := context.WithCancelCause(context.Background())
+	defer cancelRequests(nil)
 	srv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       serverIdleTimeout,
 		// No WriteTimeout: answers stream for as long as the upstream talks.
+		BaseContext: func(net.Listener) context.Context { return base },
 	}
+	srv.RegisterOnShutdown(func() { cancelRequests(errShuttingDown) })
 	slog.Info("igor listening",
 		"addr", ln.Addr().String(), "wire", s.cfg.Wire, "model", s.cfg.Model,
 		"auth", s.cfg.IncomingToken != "")
@@ -74,7 +86,7 @@ func (s *Server) serve(ctx context.Context, ln net.Listener) error {
 	case <-ctx.Done():
 	}
 
-	sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	sctx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(sctx); err != nil {
 		_ = srv.Close() // Cuts the streams still open after the grace period.
@@ -202,8 +214,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.provider.Stream(r.Context(), s.cfg, upstream, fw); err != nil {
 		if r.Context().Err() != nil {
-			slog.Info("client disconnected", "invocation", req.InvocationID)
-			return
+			cause := context.Cause(r.Context())
+			if !errors.Is(cause, errShuttingDown) {
+				slog.Info("client disconnected", "invocation", req.InvocationID)
+				return
+			}
+			err = cause
 		}
 		slog.Error("stream error", "invocation", req.InvocationID, "err", err)
 		_ = fw.errorFrame(err.Error())

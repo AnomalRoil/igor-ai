@@ -89,6 +89,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	daemon.SetupLogging(cfg)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Restore default signal handling once shutdown starts, so a second
+	// Ctrl-C kills igor instead of waiting for open streams.
+	context.AfterFunc(ctx, stop)
 	if err := daemon.NewServer(cfg).Run(ctx); err != nil {
 		slog.Error("igor: server stopped", "err", err)
 		return 1

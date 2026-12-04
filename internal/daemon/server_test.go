@@ -601,3 +601,170 @@ func TestVersionOf(t *testing.T) {
 		})
 	}
 }
+
+// blockingProvider streams nothing until its context ends, or, with
+// ignoreCancel, until release closes.
+type blockingProvider struct {
+	started      chan struct{}
+	release      chan struct{}
+	ignoreCancel bool
+}
+
+func (p *blockingProvider) Stream(ctx context.Context, _ *Config, _ *upstreamRequest, _ *frameWriter) error {
+	close(p.started)
+	if p.ignoreCancel {
+		<-p.release
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// startStream serves srv on a loopback listener, opens a chat stream and
+// waits until the provider is streaming. It returns serve's result channel,
+// the open response and the function that stops serve.
+func startStream(t *testing.T, srv *Server, p *blockingProvider) (<-chan error, *http.Response, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.provider = p
+	errc := make(chan error, 1)
+	go func() { errc <- srv.serve(ctx, ln) }()
+	resp, err := http.Post("http://"+ln.Addr().String()+"/api/cli/chat", "application/json", strings.NewReader(atuinRequestBody))
+	if err != nil {
+		t.Fatalf("POST /api/cli/chat: %v", err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	<-p.started
+	return errc, resp, cancel
+}
+
+func TestServe_ShutdownEndsStreams(t *testing.T) {
+	srv := NewServer(&Config{Listen: "127.0.0.1:0", Wire: wireOpenAI, Model: "m"})
+	p := &blockingProvider{started: make(chan struct{})}
+	errc, resp, cancel := startStream(t, srv, p)
+
+	cancel()
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Errorf("serve with an open stream = %v, want nil", err)
+		}
+	case <-time.After(srv.shutdownTimeout / 2):
+		t.Fatal("serve did not end the open stream promptly")
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading stream: %v", err)
+	}
+	errs := framesByEvent(parseFrames(t, body), "error")
+	if len(errs) != 1 {
+		t.Fatalf("stream after shutdown = %s, want one error frame", body)
+	}
+	if msg, _ := errs[0].Data["message"].(string); msg != errShuttingDown.Error() {
+		t.Errorf("error frame = %q, want %q", msg, errShuttingDown)
+	}
+}
+
+func TestServe_ShutdownTimeoutClosesStreams(t *testing.T) {
+	srv := NewServer(&Config{Listen: "127.0.0.1:0", Wire: wireOpenAI, Model: "m"})
+	srv.shutdownTimeout = 50 * time.Millisecond
+	p := &blockingProvider{started: make(chan struct{}), release: make(chan struct{}), ignoreCancel: true}
+	t.Cleanup(func() { close(p.release) })
+	errc, resp, cancel := startStream(t, srv, p)
+
+	cancel()
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Error("serve with a stuck stream = nil, want a shutdown error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return after the shutdown timeout")
+	}
+	if _, err := io.ReadAll(resp.Body); err == nil {
+		t.Error("reading a stuck stream after forced close = nil error, want the connection cut")
+	}
+}
+
+func TestRun_ListenError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	srv := NewServer(&Config{Listen: ln.Addr().String(), Wire: wireOpenAI, Model: "m"})
+	if err := srv.Run(context.Background()); err == nil {
+		t.Errorf("Run(%s) on a used port = nil, want an error", ln.Addr())
+	}
+}
+
+// The checks run in a fixed order: method, then token, then content type.
+func TestHandleChat_CheckOrder(t *testing.T) {
+	tests := []struct {
+		name        string
+		method      string
+		auth        string
+		contentType string
+		want        int
+	}{
+		{name: "get without token or json", method: http.MethodGet, want: http.StatusMethodNotAllowed},
+		{name: "put", method: http.MethodPut, auth: "Bearer secret", contentType: "application/json", want: http.StatusMethodNotAllowed},
+		{name: "post without token or json", method: http.MethodPost, contentType: "text/plain", want: http.StatusUnauthorized},
+		{name: "post with token, not json", method: http.MethodPost, auth: "Bearer secret", contentType: "text/plain", want: http.StatusUnsupportedMediaType},
+	}
+	srv := NewServer(&Config{Wire: wireOpenAI, Model: "m", IncomingToken: "secret"})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/api/cli/chat", strings.NewReader("{}"))
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Errorf("%s /api/cli/chat auth=%q Content-Type=%q = %d, want %d", tc.method, tc.auth, tc.contentType, rec.Code, tc.want)
+			}
+		})
+	}
+}
+
+// The description names the backend buildConfig chose, not the wire it speaks.
+func TestHandleModels_BackendFromConfig(t *testing.T) {
+	tests := []struct {
+		name string
+		env  mapEnv
+		want string
+	}{
+		{name: "default", env: mapEnv{}, want: "ollama via igor"},
+		{name: "ollama uppercase", env: mapEnv{"IGOR_BACKEND": "Ollama"}, want: "ollama via igor"},
+		{name: "gateway", env: mapEnv{"IGOR_BACKEND": "gateway"}, want: "gateway via igor"},
+		{name: "gateway-openai", env: mapEnv{"IGOR_BACKEND": "gateway-openai"}, want: "gateway-openai via igor"},
+		{name: "anthropic", env: mapEnv{"IGOR_BACKEND": "anthropic", "IGOR_API_KEY": "k"}, want: "anthropic via igor"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := buildConfig(atuinConfig{}, tc.env)
+			if err != nil {
+				t.Fatalf("buildConfig(%v): %v", tc.env, err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://localhost/api/cli/models", nil)
+			rec := httptest.NewRecorder()
+			NewServer(cfg).Handler().ServeHTTP(rec, req)
+			var got modelList
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatalf("decoding %s: %v", rec.Body, err)
+			}
+			if len(got.Models) != 1 || got.Models[0].Description != tc.want {
+				t.Errorf("GET /api/cli/models with %v = %s, want description %q", tc.env, rec.Body, tc.want)
+			}
+		})
+	}
+}
