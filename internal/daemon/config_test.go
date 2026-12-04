@@ -199,12 +199,17 @@ func TestBuildConfig_UnknownBackend(t *testing.T) {
 }
 
 func TestResolveModel(t *testing.T) {
-	c := &Config{Model: "default"}
-	if got := c.resolveModel("  override  "); got != "override" {
-		t.Errorf("override = %q", got)
+	c := &Config{Model: "qwen3"}
+	tests := []struct{ requested, want string }{
+		{"  override  ", "override"},
+		{"", "qwen3"},
+		{defaultModelAlias, "qwen3"},
+		{" " + defaultModelAlias + " ", "qwen3"},
 	}
-	if got := c.resolveModel(""); got != "default" {
-		t.Errorf("default = %q", got)
+	for _, tt := range tests {
+		if got := c.resolveModel(tt.requested); got != tt.want {
+			t.Errorf("resolveModel(%q) = %q, want %q", tt.requested, got, tt.want)
+		}
 	}
 }
 

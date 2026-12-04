@@ -127,9 +127,9 @@ igor binds the host and port of `endpoint`, with port 80 when `endpoint` has non
 
 ### Model selection
 
-The top-level `model` in `ai.toml`, the `ATUIN_AI__MODEL` variable, and the client's `/model` picker set the model per request. A per-request model overrides `[igor].model` and is passed upstream as is. `GET /api/cli/models` lists igor's configured model as the only choice.
+The top-level `model` in `ai.toml`, the `ATUIN_AI__MODEL` variable, and the client's `/model` picker set the model per request. A per-request model overrides `[igor].model` and is passed upstream as is, except `default`, which selects igor's configured model. `GET /api/cli/models` lists that model as the only choice, under the alias `default`, so a saved pick follows later changes to `[igor].model`, `IGOR_MODEL` or `IGOR_BACKEND`.
 
-When `IGOR_BACKEND` selects a different backend than the file's `backend`, igor ignores the file's `model`, `base_url` and `api_key`, since they belong to the other backend. If the file sets no `backend`, igor keeps its `model` and `api_key` and ignores only its `base_url`, so another provider's key is never sent to that URL.
+When `IGOR_BACKEND` selects a different backend than the file's `backend`, igor ignores the file's `model`, `base_url` and `api_key`, since they belong to the other backend. If the file sets no `backend`, igor keeps its `model`. It also keeps its `api_key`, unless the file sets a `base_url`: igor then ignores both, so neither key nor URL reaches another provider.
 
 ### Environment variables
 
@@ -150,7 +150,7 @@ When `IGOR_BACKEND` selects a different backend than the file's `backend`, igor 
 | `ANTHROPIC_API_KEY` | none | none | Fallback key for the `anthropic` backend |
 | `OPENAI_API_KEY` | none | none | Fallback key for the `openai` backend |
 
-`OLLAMA_HOST` accepts a full URL, `host:port`, or a bare host such as `gpu-box`; a value without a port gets Ollama's default port 11434.
+`OLLAMA_HOST` accepts a full URL, `host:port`, or a bare host such as `gpu-box`. A bare host gets Ollama's default port 11434, but a URL without a port gets its scheme's port, 80 or 443: write `http://gpu-box:11434`.
 
 ### Backends
 
@@ -224,11 +224,11 @@ curl -s http://127.0.0.1:8788/healthz
 # {"model":"hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0","status":"ok","version":"v0.1.0","wire":"openai"}
 ```
 
-`GET /api/cli/models` returns the model list the client's `/model` picker shows: the configured model, described by its backend. Any other method gets 405.
+`GET /api/cli/models` returns the model list the client's `/model` picker shows: the configured model under the alias `default`, described by its backend. Any other method gets 405.
 
 ```sh
 curl -s http://127.0.0.1:8788/api/cli/models
-# {"default":"hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0","models":[{"alias":"hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0","name":"hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0","description":"ollama via igor"}]}
+# {"default":"default","models":[{"alias":"default","name":"hf.co/google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0","description":"ollama via igor"}]}
 ```
 
 ## Debug igor

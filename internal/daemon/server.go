@@ -154,8 +154,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(modelList{
-		Default: s.cfg.Model,
-		Models:  []modelInfo{{Alias: s.cfg.Model, Name: s.cfg.Model, Description: backend + " via igor"}},
+		Default: defaultModelAlias,
+		Models:  []modelInfo{{Alias: defaultModelAlias, Name: s.cfg.Model, Description: backend + " via igor"}},
 	})
 }
 

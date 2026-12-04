@@ -310,6 +310,14 @@ func TestBuildConfig_EnvBackendDropsFileBackendSettings(t *testing.T) {
 			wantKey:   "sk-ant",
 		},
 		{
+			name:      "file without backend drops base_url and its key for another backend",
+			file:      igorSection{BaseURL: "https://compat-host", Model: "m", APIKey: "sk-file"},
+			env:       mapEnv{"IGOR_BACKEND": "openai", "OPENAI_API_KEY": "sk-oai"},
+			wantBase:  openaiAPI,
+			wantModel: "m",
+			wantKey:   "sk-oai",
+		},
+		{
 			name:      "file without backend keeps everything for ollama",
 			file:      igorSection{BaseURL: "http://gpu-box:11434", Model: "qwen3", APIKey: "sk-file"},
 			env:       mapEnv{"IGOR_BACKEND": "ollama"},
@@ -336,6 +344,15 @@ func TestBuildConfig_IgnoredFileKeyError(t *testing.T) {
 	file := fileSettings{path: "/cfg/ai.toml", table: "[igor]", igor: igorSection{Backend: "openai", APIKey: "sk-openai"}}
 	_, err := buildConfig(file, mapEnv{"IGOR_BACKEND": "anthropic"})
 	want := `the api_key in /cfg/ai.toml is for backend "openai" and was ignored`
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("buildConfig() error = %v, want containing %q", err, want)
+	}
+}
+
+func TestBuildConfig_IgnoredFileKeyWithBaseURLError(t *testing.T) {
+	file := fileSettings{path: "/cfg/ai.toml", table: "[igor]", igor: igorSection{BaseURL: "https://compat-host", APIKey: "sk-file"}}
+	_, err := buildConfig(file, mapEnv{"IGOR_BACKEND": "anthropic"})
+	want := "the api_key in /cfg/ai.toml goes with its base_url and was ignored"
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("buildConfig() error = %v, want containing %q", err, want)
 	}

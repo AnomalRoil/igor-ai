@@ -162,10 +162,13 @@ func buildConfig(file fileSettings, e env) (*Config, error) {
 			dropped = fmt.Sprintf("; the api_key in %s is for backend %q and was ignored", file.path, fileBackend)
 		}
 		ig.Model, ig.BaseURL, ig.APIKey = "", "", ""
-	default:
-		// A file without backend ties model and api_key to no provider, but its
-		// base_url likely points at Ollama and must not receive another key.
-		ig.BaseURL = ""
+	case ig.BaseURL != "":
+		// A file without backend pairs base_url and api_key with no provider;
+		// neither may follow the env to another provider's host.
+		if ig.APIKey != "" {
+			dropped = fmt.Sprintf("; the api_key in %s goes with its base_url and was ignored", file.path)
+		}
+		ig.BaseURL, ig.APIKey = "", ""
 	}
 
 	c := &Config{
@@ -497,11 +500,16 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// resolveModel picks the model for a request: a non-empty per-request override
-// wins, otherwise the configured default.
+// defaultModelAlias is the alias /api/cli/models advertises for the configured
+// model, so a client that saves the picked alias follows later config changes.
+const defaultModelAlias = "default"
+
+// resolveModel picks the model for a request: a per-request override wins,
+// except an empty one or defaultModelAlias, which select the configured model.
 func (c *Config) resolveModel(requested string) string {
-	if strings.TrimSpace(requested) != "" {
-		return strings.TrimSpace(requested)
+	requested = strings.TrimSpace(requested)
+	if requested == "" || requested == defaultModelAlias {
+		return c.Model
 	}
-	return c.Model
+	return requested
 }

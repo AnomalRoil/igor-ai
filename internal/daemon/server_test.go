@@ -473,15 +473,15 @@ func TestHandleModels(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decoding %s: %v", rec.Body, err)
 	}
-	if got.Default == nil || *got.Default != "llama3.1" {
-		t.Errorf("default = %v, want llama3.1", got.Default)
+	if got.Default == nil || *got.Default != defaultModelAlias {
+		t.Errorf("default = %v, want %q", got.Default, defaultModelAlias)
 	}
 	if got.Models == nil || len(*got.Models) != 1 {
 		t.Fatalf("models = %s, want one model", rec.Body)
 	}
 	m := (*got.Models)[0]
-	if m.Alias == nil || *m.Alias != "llama3.1" || m.Name == nil || *m.Name != "llama3.1" || m.Description == nil || *m.Description != "ollama via igor" {
-		t.Errorf("model = %s, want alias and name llama3.1, description %q", rec.Body, "ollama via igor")
+	if m.Alias == nil || *m.Alias != defaultModelAlias || m.Name == nil || *m.Name != "llama3.1" || m.Description == nil || *m.Description != "ollama via igor" {
+		t.Errorf("model = %s, want alias %q, name llama3.1, description %q", rec.Body, defaultModelAlias, "ollama via igor")
 	}
 }
 
