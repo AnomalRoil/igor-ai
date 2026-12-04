@@ -390,7 +390,6 @@ func TestParseOpenAIStream_Termination(t *testing.T) {
 		{"lengthMidCall", call + `data: {"choices":[{"delta":{},"finish_reason":"length"}]}` + "\n\ndata: [DONE]\n\n", errTruncated},
 		{"noDone", call, errUnterminated},
 		{"finishWithoutDone", `data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}` + "\n\n", nil},
-		{"lengthPlainText", `data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"length"}]}` + "\n\n", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fw, read := newCaptureWriter(t)
@@ -465,5 +464,100 @@ func TestStripCodeFence(t *testing.T) {
 		if got := stripCodeFence(in); got != want {
 			t.Errorf("stripCodeFence(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// anthropicStream builds an Anthropic stream holding text, an optional
+// tool_use, and the given stop reason.
+func anthropicStream(text string, withCall bool, stopReason string) string {
+	var b strings.Builder
+	if text != "" {
+		enc, _ := json.Marshal(text)
+		b.WriteString(`event: content_block_delta` + "\n" + `data: {"index":0,"delta":{"type":"text_delta","text":` + string(enc) + `}}` + "\n\n")
+	}
+	if withCall {
+		b.WriteString("event: content_block_start\n" + `data: {"index":1,"content_block":{"type":"tool_use","id":"t","name":"read_file"}}` + "\n\n")
+		b.WriteString("event: content_block_delta\n" + `data: {"index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}` + "\n\n")
+		b.WriteString("event: content_block_stop\n" + `data: {"index":1}` + "\n\n")
+	}
+	b.WriteString("event: message_delta\n" + `data: {"delta":{"stop_reason":"` + stopReason + `"}}` + "\n\n")
+	b.WriteString("event: message_stop\ndata: {}\n\n")
+	return b.String()
+}
+
+func TestParseAnthropicStream_StopReasons(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stream    string
+		wantText  string
+		wantErr   error
+		wantCalls int
+	}{
+		{"endTurn", anthropicStream("hi", false, "end_turn"), "hi", nil, 0},
+		{"toolUse", anthropicStream("hi", true, "tool_use"), "hi", nil, 1},
+		{"maxTokensText", anthropicStream("hi", false, "max_tokens"), "hi" + truncatedNotice, nil, 0},
+		{"contextWindowText", anthropicStream("hi", false, "model_context_window_exceeded"), "hi" + contextWindowNotice, nil, 0},
+		{"maxTokensCall", anthropicStream("hi", true, "max_tokens"), "hi", errTruncated, 0},
+		{"contextWindowCall", anthropicStream("hi", true, "model_context_window_exceeded"), "hi", errContextWindow, 0},
+		{"refusal", anthropicStream("I", false, "refusal"), "I", errRefused, 0},
+		{"refusalCall", anthropicStream("", true, "refusal"), "", errRefused, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fw, read := newCaptureWriter(t)
+			if err := parseAnthropicStream(strings.NewReader(tc.stream), fw); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("parseAnthropicStream error = %v, want %v", err, tc.wantErr)
+			}
+			frames := read()
+			if got := joinText(frames); got != tc.wantText {
+				t.Errorf("parseAnthropicStream text = %q, want %q", got, tc.wantText)
+			}
+			if got := len(framesByEvent(frames, "tool_call")); got != tc.wantCalls {
+				t.Errorf("parseAnthropicStream tool_calls = %d, want %d", got, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestParseOpenAIStream_FinishReasons(t *testing.T) {
+	text := func(s string) string {
+		enc, _ := json.Marshal(s)
+		return `data: {"choices":[{"delta":{"content":` + string(enc) + `}}]}` + "\n\n"
+	}
+	call := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read_file","arguments":"{}"}}]}}]}` + "\n\n"
+	finish := func(reason string) string {
+		return `data: {"choices":[{"delta":{},"finish_reason":"` + reason + `"}]}` + "\n\ndata: [DONE]\n\n"
+	}
+	for _, tc := range []struct {
+		name      string
+		stream    string
+		wantText  string
+		wantErr   error
+		wantCalls int
+	}{
+		{"stop", text("hi") + finish("stop"), "hi", nil, 0},
+		{"toolCalls", call + finish("tool_calls"), "", nil, 1},
+		{"lengthText", text("hi") + finish("length"), "hi" + truncatedNotice, nil, 0},
+		{"lengthCall", call + finish("length"), "", errTruncated, 0},
+		{"lengthHeldJSON", text(`{"name":"read_file","argu`) + finish("length"), `{"name":"read_file","argu` + truncatedNotice, nil, 0},
+		{"lengthHeldJSONWithCall", text(`{"a":`) + call + finish("length"), `{"a":`, errTruncated, 0},
+		{"contentFilter", text("hi") + finish("content_filter"), "hi", errContentFilter, 0},
+		{"contentFilterCall", call + finish("content_filter"), "", errContentFilter, 0},
+		// Held text is not released: the filter stopped it for a reason.
+		{"contentFilterHeld", text(`{"a":`) + finish("content_filter"), "", errContentFilter, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fw, read := newCaptureWriter(t)
+			err := parseOpenAIStream(strings.NewReader(tc.stream), fw, map[string]bool{"read_file": true})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("parseOpenAIStream error = %v, want %v", err, tc.wantErr)
+			}
+			frames := read()
+			if got := joinText(frames); got != tc.wantText {
+				t.Errorf("parseOpenAIStream text = %q, want %q", got, tc.wantText)
+			}
+			if got := len(framesByEvent(frames, "tool_call")); got != tc.wantCalls {
+				t.Errorf("parseOpenAIStream tool_calls = %d, want %d", got, tc.wantCalls)
+			}
+		})
 	}
 }

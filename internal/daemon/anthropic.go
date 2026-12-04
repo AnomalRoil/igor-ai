@@ -78,6 +78,18 @@ func (anthropicProvider) Stream(ctx context.Context, c *Config, req *upstreamReq
 	return parseAnthropicStream(stream, fw)
 }
 
+var (
+	errRefused       = errors.New("the model declined to answer")
+	errContextWindow = errors.New("the conversation filled the model's context window during a tool call; start a new conversation")
+)
+
+// These notices end a text answer cut off by the output token limit or the
+// context window, so the user can tell it from a complete one.
+const (
+	truncatedNotice     = "\n\n[answer truncated: raise max_tokens (IGOR_MAX_TOKENS)]"
+	contextWindowNotice = "\n\n[answer truncated: the conversation filled the model's context window; start a new conversation]"
+)
+
 // toolAccum accumulates a streaming tool_use content block.
 type toolAccum struct {
 	id    string
@@ -169,13 +181,22 @@ func parseAnthropicStream(r io.Reader, fw *frameWriter) error {
 		}
 		return nil
 	})
+	pending := len(complete) > 0 || len(open) > 0
 	switch {
 	case err != nil:
 		return err
-	case stopReason == "max_tokens" && (len(complete) > 0 || len(open) > 0):
+	case stopReason == "refusal":
+		return errRefused
+	case stopReason == "model_context_window_exceeded" && pending:
+		return errContextWindow
+	case stopReason == "max_tokens" && pending:
 		return errTruncated
 	case !stopped:
 		return errUnterminated
+	case stopReason == "max_tokens":
+		return fw.text(truncatedNotice)
+	case stopReason == "model_context_window_exceeded":
+		return fw.text(contextWindowNotice)
 	}
 	for _, t := range complete {
 		if err := fw.toolCall(t.id, t.name, t.input.Bytes()); err != nil {
