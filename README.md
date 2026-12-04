@@ -114,9 +114,10 @@ If `ai.toml` holds an `api_key`, make it readable only by you (`chmod 600`).
 
 igor finds `ai.toml` the way the client does:
 
-1. `$ATUIN_CONFIG_DIR/ai.toml`
+1. `$ATUIN_CONFIG_DIR/ai.toml`, when `ATUIN_CONFIG_DIR` is set
 2. `$ATUIN_HOME/ai.toml`, when `ATUIN_HOME` is an absolute path
-3. `~/.atuin/ai.toml`
+3. `~/.atuin/ai.toml`, when it exists
+4. `$XDG_CONFIG_HOME/atuin/ai.toml` when `XDG_CONFIG_HOME` is an absolute path, otherwise `~/.config/atuin/ai.toml`
 
 To read a different file, set `IGOR_ATUIN_CONFIG` to its path. A missing file is fine: igor runs on defaults and environment variables.
 
@@ -128,7 +129,7 @@ igor binds the host and port of `endpoint`. To bind something else, set `listen`
 
 The top-level `model` in `ai.toml`, the `ATUIN_AI__MODEL` variable, and the client's `/model` picker set the model per request. A per-request model overrides `[igor].model` and is passed upstream as is. `GET /api/cli/models` lists igor's configured model as the only choice.
 
-When `IGOR_BACKEND` selects a different backend than the file's `backend`, igor ignores the file's `model`, `base_url` and `api_key`, since they belong to the other backend.
+When `IGOR_BACKEND` selects a different backend than the file's `backend` (`ollama` when the file sets none), igor ignores the file's `model`, `base_url` and `api_key`, since they belong to the other backend.
 
 ### Environment variables
 
