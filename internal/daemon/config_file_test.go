@@ -287,12 +287,35 @@ func TestBuildConfig_EnvBackendDropsFileBackendSettings(t *testing.T) {
 			wantKey:   "sk-file",
 		},
 		{
-			name:      "file without backend is ollama",
-			file:      igorSection{BaseURL: "http://gpu-box:11434", Model: "qwen3", APIKey: "sk-file"},
+			name:      "file without backend keeps model and key",
+			file:      igorSection{Model: "claude-opus-4-8", APIKey: "sk-file"},
+			env:       mapEnv{"IGOR_BACKEND": "anthropic"},
+			wantBase:  anthropicAPI,
+			wantModel: "claude-opus-4-8",
+			wantKey:   "sk-file",
+		},
+		{
+			name:      "file without backend keeps model for gateway",
+			file:      igorSection{Model: "claude-opus-4-8"},
+			env:       mapEnv{"IGOR_BACKEND": "gateway"},
+			wantBase:  gatewayBase + "/anthropic",
+			wantModel: "claude-opus-4-8",
+		},
+		{
+			name:      "file without backend drops base_url for another backend",
+			file:      igorSection{BaseURL: "http://gpu-box:11434"},
 			env:       mapEnv{"IGOR_BACKEND": "anthropic", "ANTHROPIC_API_KEY": "sk-ant"},
 			wantBase:  anthropicAPI,
 			wantModel: defaultClaudeMdl,
 			wantKey:   "sk-ant",
+		},
+		{
+			name:      "file without backend keeps everything for ollama",
+			file:      igorSection{BaseURL: "http://gpu-box:11434", Model: "qwen3", APIKey: "sk-file"},
+			env:       mapEnv{"IGOR_BACKEND": "ollama"},
+			wantBase:  "http://gpu-box:11434",
+			wantModel: "qwen3",
+			wantKey:   "sk-file",
 		},
 	}
 	for _, tt := range tests {
@@ -306,6 +329,15 @@ func TestBuildConfig_EnvBackendDropsFileBackendSettings(t *testing.T) {
 					c.BaseURL, c.Model, c.APIKey, tt.wantBase, tt.wantModel, tt.wantKey)
 			}
 		})
+	}
+}
+
+func TestBuildConfig_IgnoredFileKeyError(t *testing.T) {
+	file := fileSettings{path: "/cfg/ai.toml", table: "[igor]", igor: igorSection{Backend: "openai", APIKey: "sk-openai"}}
+	_, err := buildConfig(file, mapEnv{"IGOR_BACKEND": "anthropic"})
+	want := `the api_key in /cfg/ai.toml is for backend "openai" and was ignored`
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("buildConfig() error = %v, want containing %q", err, want)
 	}
 }
 

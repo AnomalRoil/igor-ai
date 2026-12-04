@@ -124,7 +124,10 @@ type igorSection struct {
 //  3. environment variables (IGOR_*)
 //
 // Recognised backends: ollama (default), gateway, gateway-openai, anthropic,
-// openai. Config.ConfigFile names the file read, if any.
+// openai. Config.ConfigFile names the file read, if any. When IGOR_BACKEND
+// differs from the file's backend, the file's model, base_url and api_key are
+// ignored; a file without backend keeps model and api_key and loses only
+// base_url.
 func LoadConfig() (*Config, error) {
 	home, _ := os.UserHomeDir() // without a home, only env-based paths apply
 	file, err := loadClientFile(osEnv{}, home)
@@ -147,9 +150,19 @@ func buildConfig(file fileSettings, e env) (*Config, error) {
 	// (1) backend: env > file > default.
 	fileBackend := strings.ToLower(firstNonEmpty(ig.Backend, "ollama"))
 	backend := strings.ToLower(firstNonEmpty(e.get("IGOR_BACKEND"), fileBackend))
-	if backend != fileBackend {
+	var dropped string
+	switch {
+	case backend == fileBackend:
+	case ig.Backend != "":
 		// These belong to the file's backend, not the one the env selected.
+		if ig.APIKey != "" {
+			dropped = fmt.Sprintf("; the api_key in %s is for backend %q and was ignored", file.path, fileBackend)
+		}
 		ig.Model, ig.BaseURL, ig.APIKey = "", "", ""
+	default:
+		// A file without backend ties model and api_key to no provider, but its
+		// base_url likely points at Ollama and must not receive another key.
+		ig.BaseURL = ""
 	}
 
 	c := &Config{
@@ -270,7 +283,7 @@ func buildConfig(file fileSettings, e env) (*Config, error) {
 	c.BaseURL = strings.TrimRight(c.BaseURL, "/")
 
 	if (backend == "anthropic" || backend == "openai") && c.APIKey == "" {
-		return nil, fmt.Errorf("backend %q requires an API key (set api_key in %s or IGOR_API_KEY)", backend, firstNonEmpty(file.table, "[igor]"))
+		return nil, fmt.Errorf("backend %q requires an API key (set api_key in %s or IGOR_API_KEY)%s", backend, firstNonEmpty(file.table, "[igor]"), dropped)
 	}
 
 	return c, nil
