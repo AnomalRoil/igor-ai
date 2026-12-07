@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -54,10 +55,12 @@ type toolUse struct {
 // tool_use, which Anthropic rejects with a 400 and which makes Ollama models
 // degrade into emitting tool calls as plain text; it gets a synthetic "not
 // completed" result, except suggest_command, which never gets one by design
-// and is answered as suggested. A tool_result whose tool_use is gone is kept as plain text
-// so its content is not lost. Messages that need no change pass through
-// byte-for-byte.
+// and is answered as suggested. A tool_result whose tool_use is gone is kept
+// as plain text so its content is not lost. Empty and whitespace-only text,
+// which Anthropic rejects, is dropped, and so is a message left empty.
+// Messages that need no change pass through byte-for-byte.
 func repairToolPairing(msgs []json.RawMessage) []json.RawMessage {
+	msgs = dropBlankMessages(msgs)
 	out := make([]json.RawMessage, 0, len(msgs)+1)
 	var open []toolUse // calls the following user run must answer
 
@@ -100,26 +103,28 @@ func repairToolPairing(msgs []json.RawMessage) []json.RawMessage {
 	return out
 }
 
+// dropBlankMessages applies dropBlankText to every user and assistant message.
+func dropBlankMessages(msgs []json.RawMessage) []json.RawMessage {
+	out := make([]json.RawMessage, 0, len(msgs))
+	for _, rm := range msgs {
+		role := roleOf(rm)
+		if role != "assistant" && role != "user" {
+			out = append(out, rm)
+			continue
+		}
+		if cleaned := dropBlankText(rm); cleaned != nil {
+			out = append(out, cleaned)
+		}
+	}
+	return out
+}
+
 func roleOf(rm json.RawMessage) string {
 	var head message
 	if json.Unmarshal(rm, &head) != nil {
 		return ""
 	}
 	return head.Role
-}
-
-// contentBlocks returns a message's content as blocks, wrapping plain string
-// content as a text block. Empty content yields no blocks.
-func contentBlocks(head message) []json.RawMessage {
-	var blocks []json.RawMessage
-	if json.Unmarshal(head.Content, &blocks) == nil {
-		return blocks
-	}
-	var s string
-	if json.Unmarshal(head.Content, &s) == nil && s != "" {
-		return []json.RawMessage{textBlock(s)}
-	}
-	return nil
 }
 
 func textBlock(text string) json.RawMessage {
@@ -133,7 +138,8 @@ func mergeAssistantRun(run []json.RawMessage) (json.RawMessage, []toolUse) {
 	for _, rm := range run {
 		var head message
 		if json.Unmarshal(rm, &head) == nil {
-			blocks = append(blocks, contentBlocks(head)...)
+			b, _ := blockArray(head.Content)
+			blocks = append(blocks, b...)
 		}
 	}
 	var calls []toolUse
@@ -150,81 +156,130 @@ func mergeAssistantRun(run []json.RawMessage) (json.RawMessage, []toolUse) {
 }
 
 // repairUserRun makes a run of consecutive user messages answer exactly the
-// calls in open: results for other ids become text blocks, and results for
-// missing ids are prepended to the first message (Anthropic requires
-// tool_result blocks before other content). An empty run yields one synthetic
-// message when anything is missing.
+// calls in open. A run that needs no repair is returned as-is. Otherwise it is
+// rebuilt as one message, as both wires require the results to come first:
+// the results in call order (synthetic ones for missing calls), then results
+// answering nothing else as text, then the remaining content. Messages of an
+// unknown shape cannot be merged and follow the rebuilt message unchanged.
 func repairUserRun(run []json.RawMessage, open []toolUse) []json.RawMessage {
 	expected := make(map[string]bool, len(open))
 	for _, c := range open {
 		expected[c.id] = true
 	}
-	answered := map[string]bool{}
-	out := make([]json.RawMessage, 0, len(run))
+	kept := map[string]json.RawMessage{}
+	var orphans, other, opaque []json.RawMessage
+	repair := false
 	for _, rm := range run {
-		out = append(out, detachOrphanResults(rm, expected, answered))
-	}
-
-	var missing []toolUse
-	for _, c := range open {
-		if !answered[c.id] {
-			missing = append(missing, c)
+		var head message
+		var blocks []json.RawMessage
+		ok := false
+		if json.Unmarshal(rm, &head) == nil {
+			blocks, ok = blockArray(head.Content)
+		}
+		if !ok {
+			opaque = append(opaque, rm)
+			continue
+		}
+		for _, raw := range blocks {
+			var b anthropicBlock
+			if json.Unmarshal(raw, &b) != nil || b.Type != "tool_result" {
+				if b.Type != "text" || !isBlank(b.Text) {
+					other = append(other, raw)
+				}
+				continue
+			}
+			if expected[b.ToolUseID] && kept[b.ToolUseID] == nil {
+				kept[b.ToolUseID] = raw
+				repair = repair || len(other) > 0 || len(opaque) > 0
+				continue
+			}
+			orphans = append(orphans, textBlock("[tool result]\n"+toolResultContent(b)))
+			repair = true
 		}
 	}
-	if len(missing) == 0 {
-		return out
+	if !repair && len(kept) == len(open) {
+		return run
 	}
-	if len(out) == 0 {
-		return []json.RawMessage{syntheticToolResultMessage(missing)}
+	blocks := make([]json.RawMessage, 0, len(open)+len(orphans)+len(other))
+	for _, c := range open {
+		if r, ok := kept[c.id]; ok {
+			blocks = append(blocks, r)
+		} else {
+			blocks = append(blocks, syntheticToolResult(c))
+		}
 	}
-	out[0] = prependToolResults(out[0], missing)
-	return out
+	blocks = append(blocks, orphans...)
+	blocks = append(blocks, other...)
+	if len(blocks) == 0 {
+		return opaque
+	}
+	return append([]json.RawMessage{rawJSON(map[string]any{"role": "user", "content": blocks})}, opaque...)
 }
 
-// detachOrphanResults turns tool_result blocks that answer no expected id, or
-// an id already answered, into text blocks, and records the ids it kept in
-// answered. It returns rm unchanged when nothing needs fixing.
-func detachOrphanResults(rm json.RawMessage, expected, answered map[string]bool) json.RawMessage {
+// blockArray returns content as blocks, wrapping non-blank string content as a
+// text block. ok is false for a shape other than null, a string or an array.
+func blockArray(content json.RawMessage) (blocks []json.RawMessage, ok bool) {
+	if isNull(content) {
+		return nil, true
+	}
+	if json.Unmarshal(content, &blocks) == nil {
+		return blocks, true
+	}
+	var s string
+	if json.Unmarshal(content, &s) != nil {
+		return nil, false
+	}
+	if isBlank(s) {
+		return nil, true
+	}
+	return []json.RawMessage{textBlock(s)}, true
+}
+
+// dropBlankText removes empty and whitespace-only text from a message, which
+// Anthropic rejects with a 400. It returns rm unchanged when nothing is
+// blank, and nil when no content is left. Content of an unknown shape is kept.
+func dropBlankText(rm json.RawMessage) json.RawMessage {
 	var head message
 	if json.Unmarshal(rm, &head) != nil {
+		return rm
+	}
+	if isNull(head.Content) {
+		return nil
+	}
+	var s string
+	if json.Unmarshal(head.Content, &s) == nil {
+		if isBlank(s) {
+			return nil
+		}
 		return rm
 	}
 	var blocks []json.RawMessage
 	if json.Unmarshal(head.Content, &blocks) != nil {
 		return rm
 	}
-	changed := false
-	for i, raw := range blocks {
+	kept := blocks[:0:0]
+	for _, raw := range blocks {
 		var b anthropicBlock
-		if json.Unmarshal(raw, &b) != nil || b.Type != "tool_result" {
+		if json.Unmarshal(raw, &b) == nil && b.Type == "text" && isBlank(b.Text) {
 			continue
 		}
-		if expected[b.ToolUseID] && !answered[b.ToolUseID] {
-			answered[b.ToolUseID] = true
-			continue
-		}
-		blocks[i] = textBlock("[tool result]\n" + toolResultContent(b))
-		changed = true
+		kept = append(kept, raw)
 	}
-	if !changed {
+	switch {
+	case len(kept) == 0:
+		return nil
+	case len(kept) == len(blocks):
 		return rm
 	}
-	return rawJSON(map[string]any{"role": head.Role, "content": blocks})
+	return rawJSON(map[string]any{"role": head.Role, "content": kept})
 }
 
-// prependToolResults inserts synthetic tool_result blocks for calls before the
-// message's existing content.
-func prependToolResults(rm json.RawMessage, calls []toolUse) json.RawMessage {
-	var head message
-	if json.Unmarshal(rm, &head) != nil {
-		return rm
-	}
-	blocks := make([]json.RawMessage, 0, len(calls)+1)
-	for _, c := range calls {
-		blocks = append(blocks, syntheticToolResult(c))
-	}
-	blocks = append(blocks, contentBlocks(head)...)
-	return rawJSON(map[string]any{"role": head.Role, "content": blocks})
+func isBlank(s string) bool { return strings.TrimSpace(s) == "" }
+
+// isNull reports whether a JSON value is absent or null.
+func isNull(v json.RawMessage) bool {
+	v = bytes.TrimSpace(v)
+	return len(v) == 0 || string(v) == "null"
 }
 
 // trimTrailingText strips trailing whitespace from the last text of a message,
@@ -293,20 +348,21 @@ func syntheticToolResultMessage(calls []toolUse) json.RawMessage {
 	return rawJSON(map[string]any{"role": "user", "content": blocks})
 }
 
-// toolResultContent extracts a tool_result's content as a plain string. The
-// content field may be a JSON string or, defensively, an array/object.
+// toolResultContent extracts a tool_result's content as a plain string,
+// marking errors since the is_error flag does not survive as text. The content
+// field may be a JSON string or, defensively, an array/object.
 func toolResultContent(b anthropicBlock) string {
-	if len(b.Content) == 0 {
-		if b.IsError {
-			return "[error]"
-		}
-		return ""
-	}
 	var s string
-	if json.Unmarshal(b.Content, &s) == nil {
-		return s
+	if json.Unmarshal(b.Content, &s) != nil && !isNull(b.Content) {
+		s = string(b.Content)
 	}
-	return string(b.Content)
+	switch {
+	case !b.IsError:
+		return s
+	case s == "":
+		return "[error]"
+	}
+	return "[error] " + s
 }
 
 // rawJSON marshals a value built from fixed-shape literals, where Marshal

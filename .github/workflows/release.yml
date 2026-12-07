@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish, e.g. v0.1.0
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build
+        env:
+          CGO_ENABLED: '0'
+          DIST: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          # Outside the checkout: untracked files would mark the VCS stamp as modified.
+          mkdir -p "$DIST"
+          for os in linux darwin; do
+            for arch in amd64 arm64; do
+              name="igor_${TAG}_${os}_${arch}"
+              mkdir "$DIST/$name"
+              GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w" -o "$DIST/$name/igor" ./cmd/igor
+              cp LICENSE README.md "$DIST/$name/"
+              tar -C "$DIST" -czf "$DIST/$name.tar.gz" "$name"
+            done
+          done
+          cd "$DIST"
+          sha256sum ./*.tar.gz | sed 's| \./| |' > checksums.txt
+          cat checksums.txt
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIST: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              "$DIST"/*.tar.gz "$DIST/checksums.txt"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+              "$DIST"/*.tar.gz "$DIST/checksums.txt"
+          fi
